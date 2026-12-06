@@ -4,13 +4,19 @@ on:
   push:
     tags:
       - "v*.*.*"
+  # cut-release.yml dispatches this on the tag it pushes.
+  workflow_dispatch:
 
 jobs:
   release:
+    if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          # git-cliff needs the history and the previous tags for the notes.
+          fetch-depth: 0
 
       - name: Setup Go
         uses: actions/setup-go@v5
@@ -18,7 +24,11 @@ jobs:
           go-version-file: go.mod
 
       - name: Generate Changelog
-        run: make changelog-current
+        # A final release's notes cover everything since the previous final
+        # release, not just the commits since its last release candidate.
+        run: |
+          if [[ "$GITHUB_REF_NAME" != *-* ]]; then export GIT_CLIFF_IGNORE_TAGS='-rc\.'; fi
+          make changelog-current
 
       - name: Build Kustomize Manifests
         run: |

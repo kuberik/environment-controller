@@ -1,0 +1,90 @@
+name: Cut release
+
+# Tags a release candidate or a final release on a release-X.Y branch with
+# hack/release.sh, creating the branch from main first when it does not exist yet.
+# Tags pushed with GITHUB_TOKEN start no workflows, so this one dispatches the
+# tag's build and release workflows itself.
+
+on:
+  workflow_dispatch:
+    inputs:
+      line:
+        description: "Release line, e.g. 0.12 (release-0.12 is created from main if missing)"
+        required: true
+      kind:
+        description: "rc = next vX.Y.Z-rc.N, final = vX.Y.Z"
+        required: true
+        type: choice
+        options: [rc, final]
+        default: rc
+
+permissions:
+  contents: write
+  actions: write
+
+concurrency:
+  group: cut-release
+  cancel-in-progress: false
+
+jobs:
+  cut:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Validate inputs
+        env:
+          LINE: ${{ inputs.line }}
+        run: |
+          [[ "$LINE" =~ ^[0-9]+\.[0-9]+$ ]] || { echo "line must look like 0.12 (got '$LINE')"; exit 1; }
+
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+          fetch-tags: true
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Configure git
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+      - name: Check out or create release-${{ inputs.line }}
+        env:
+          LINE: ${{ inputs.line }}
+          KIND: ${{ inputs.kind }}
+        run: |
+          if git ls-remote --exit-code --heads origin "release-${LINE}" >/dev/null; then
+            git checkout -B "release-${LINE}" "origin/release-${LINE}"
+          elif [[ "$KIND" == "rc" ]]; then
+            hack/release.sh branch "$LINE"
+          else
+            echo "release-${LINE} does not exist; cut an rc first"; exit 1
+          fi
+
+      - name: Tag
+        id: tag
+        env:
+          KIND: ${{ inputs.kind }}
+        run: |
+          hack/release.sh "$KIND"
+          echo "version=$(git describe --tags --exact-match HEAD)" >> "$GITHUB_OUTPUT"
+
+      - name: Push branch and tag
+        env:
+          LINE: ${{ inputs.line }}
+          VERSION: ${{ steps.tag.outputs.version }}
+        run: git push --atomic origin "release-${LINE}" "refs/tags/${VERSION}"
+
+      - name: Start the tag's workflows
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.tag.outputs.version }}
+        run: |
+          for wf in release.yml docker-build.yml; do
+            gh workflow run "$wf" --ref "$VERSION"
+          done
+          echo "### ${VERSION}" >> "$GITHUB_STEP_SUMMARY"
+          echo "Tagged on release-${{ inputs.line }}; started: release.yml docker-build.yml" >> "$GITHUB_STEP_SUMMARY"

@@ -26,8 +26,9 @@ pulumi stack init prod
 pulumi up
 ```
 
-Then, in each namespace of each cluster, create the ServiceAccount and point
-Environments at the bucket and at that cluster's queue:
+Then, in each namespace of each cluster, create the ServiceAccount and an
+EnvironmentStore for the bucket and that cluster's queue, and point the
+Environments at the store:
 
 ```yaml
 apiVersion: v1
@@ -38,16 +39,24 @@ metadata:
     eks.amazonaws.com/role-arn: <namespaceRoleArns[namespace]>
 ---
 apiVersion: environments.kuberik.com/v1alpha1
+kind: EnvironmentStore
+metadata:
+  name: default
+spec:
+  s3:
+    bucket: <bucket>
+    region: us-east-1
+    serviceAccountName: kuberik-environments
+    eventsQueueURL: <queueUrls[cluster]>   # optional
+---
+apiVersion: environments.kuberik.com/v1alpha1
 kind: Environment
 spec:
   backend:
     type: s3
     project: acme/payments
-    s3:
-      bucket: <bucket>
-      region: us-east-1
-      serviceAccountName: kuberik-environments
-      eventsQueueURL: <queueUrls[cluster]>   # optional
+    storeRef:
+      name: default
 ```
 
 The ServiceAccount needs no pods; the controller only requests tokens for it.

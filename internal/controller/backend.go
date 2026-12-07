@@ -27,6 +27,7 @@ import (
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	awsconfig "github.com/aws/aws-sdk-go-v2/config"
+	"github.com/aws/aws-sdk-go-v2/credentials"
 	"github.com/aws/aws-sdk-go-v2/credentials/stscreds"
 	awss3 "github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/sqs"
@@ -40,6 +41,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/log"
+	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	kuberikv1alpha1 "github.com/kuberik/environment-controller/api/v1alpha1"
 	s3store "github.com/kuberik/environment-controller/internal/backend/s3"
@@ -68,7 +70,7 @@ const (
 	RoleARNAnnotation = "eks.amazonaws.com/role-arn"
 	// s3TokenAudience is the audience of ServiceAccount tokens exchanged with STS.
 	s3TokenAudience = "sts.amazonaws.com"
-	// defaultS3Prefix is the key prefix when spec.backend.s3.prefix is empty.
+	// defaultS3Prefix is the key prefix when the store's spec.s3.prefix is empty.
 	defaultS3Prefix = "environments"
 	// s3TokenExpiration is the lifetime of requested ServiceAccount tokens.
 	s3TokenExpiration = time.Hour
@@ -82,17 +84,17 @@ func supportedBackend(t string) bool {
 }
 
 // S3Backend is the runtime of the "s3" Environment backend. Everything about
-// the bucket (name, region, prefix, credentials, events queue) comes from each
-// Environment's spec.backend.s3; this only caches clients and runs the event
-// watchers. It is a leader-only manager Runnable: queue watchers run while it
+// the bucket (name, region, endpoint, prefix, credentials, events queue) comes
+// from each Environment's EnvironmentStore; this only caches clients and runs the
+// event watchers. It is a leader-only manager Runnable: queue watchers run while it
 // is started.
 type S3Backend struct {
 	// LoadAWSConfig returns the base AWS configuration for a region (tests
 	// inject one). Nil means config.LoadDefaultConfig with that region.
 	LoadAWSConfig func(ctx context.Context, region string) (aws.Config, error)
-	// NewObjectAPI builds the S3 client for a configuration (tests inject a
-	// fake). Nil means s3.NewFromConfig.
-	NewObjectAPI func(aws.Config) s3store.ObjectAPI
+	// NewObjectAPI builds the S3 client for a configuration and endpoint
+	// ("" for AWS; tests inject a fake). Nil means s3.NewFromConfig.
+	NewObjectAPI func(cfg aws.Config, endpoint string) s3store.ObjectAPI
 	// NewQueueAPI builds the SQS client for a configuration. Nil means sqs.NewFromConfig.
 	NewQueueAPI func(aws.Config) s3store.QueueAPI
 
@@ -128,7 +130,7 @@ func (b *S3Backend) awsConfig(ctx context.Context, region string) (aws.Config, e
 	return awsconfig.LoadDefaultConfig(ctx, awsconfig.WithRegion(region))
 }
 
-func (b *S3Backend) store(key string, cfg aws.Config, bucket, prefix string) *s3store.Store {
+func (b *S3Backend) store(key string, cfg aws.Config, l s3Location) *s3store.Store {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if b.stores == nil {
@@ -139,11 +141,16 @@ func (b *S3Backend) store(key string, cfg aws.Config, bucket, prefix string) *s3
 	}
 	var api s3store.ObjectAPI
 	if b.NewObjectAPI != nil {
-		api = b.NewObjectAPI(cfg)
+		api = b.NewObjectAPI(cfg, l.endpoint)
 	} else {
-		api = awss3.NewFromConfig(cfg)
+		api = awss3.NewFromConfig(cfg, func(o *awss3.Options) {
+			if l.endpoint != "" {
+				o.BaseEndpoint = aws.String(l.endpoint)
+				o.UsePathStyle = true
+			}
+		})
 	}
-	s := s3store.NewStore(api, bucket, prefix)
+	s := s3store.NewStore(api, l.bucket, l.prefix)
 	b.stores[key] = s
 	return s
 }
@@ -192,48 +199,149 @@ func (r *GitHubEnvironmentReconciler) getBackend(ctx context.Context, env *kuber
 	}
 }
 
-// s3Prefix is the effective key prefix of an s3 backend config.
-func s3Prefix(c *kuberikv1alpha1.S3BackendConfig) string {
-	if c.Prefix == "" {
-		return defaultS3Prefix
-	}
-	return c.Prefix
+// s3Location is the resolved location and credentials of an s3 backend.
+type s3Location struct {
+	bucket, region, endpoint, prefix string
+	serviceAccountName, secret       string
+	eventsQueueURL                   string
 }
 
-// getS3Store returns the S3 store for an Environment, with the credentials of
-// spec.backend.s3.serviceAccountName: the controller requests a token for that
-// ServiceAccount (audience sts.amazonaws.com) and exchanges it for the IAM role
-// in its eks.amazonaws.com/role-arn annotation, so each namespace reaches only
-// what its own role allows. It also starts the watcher of the events queue.
+// s3LocationOf resolves an Environment's s3 backend from the EnvironmentStore
+// named by spec.backend.storeRef in the Environment's namespace.
+func s3LocationOf(ctx context.Context, c client.Reader, env *kuberikv1alpha1.Environment) (s3Location, error) {
+	var l s3Location
+	ref := env.Spec.Backend.StoreRef
+	if ref == nil || ref.Name == "" {
+		return l, errors.New("the s3 backend requires spec.backend.storeRef")
+	}
+	store := &kuberikv1alpha1.EnvironmentStore{}
+	if err := c.Get(ctx, types.NamespacedName{Namespace: env.Namespace, Name: ref.Name}, store); err != nil {
+		return l, fmt.Errorf("failed to get EnvironmentStore %s: %w", ref.Name, err)
+	}
+	s3 := store.Spec.S3
+	l = s3Location{
+		bucket: s3.Bucket, region: s3.Region, endpoint: s3.Endpoint, prefix: s3.Prefix,
+		serviceAccountName: s3.ServiceAccountName, eventsQueueURL: s3.EventsQueueURL,
+	}
+	if s3.SecretRef != nil {
+		l.secret = s3.SecretRef.Name
+	}
+	if l.prefix == "" {
+		l.prefix = defaultS3Prefix
+	}
+	if l.bucket == "" || l.region == "" {
+		return l, fmt.Errorf("EnvironmentStore %s requires spec.s3.bucket and spec.s3.region", ref.Name)
+	}
+	if (l.secret == "") == (l.serviceAccountName == "") {
+		return l, fmt.Errorf("EnvironmentStore %s requires exactly one of spec.s3.secretRef or spec.s3.serviceAccountName", ref.Name)
+	}
+	return l, nil
+}
+
+// storeToEnvironments maps an EnvironmentStore to the Environments of its
+// namespace that refer to it, so a changed location, queue or credential takes
+// effect at once.
+func (r *GitHubEnvironmentReconciler) storeToEnvironments(ctx context.Context, obj client.Object) []reconcile.Request {
+	envs := &kuberikv1alpha1.EnvironmentList{}
+	if err := r.List(ctx, envs, client.InNamespace(obj.GetNamespace())); err != nil {
+		return nil
+	}
+	var reqs []reconcile.Request
+	for i := range envs.Items {
+		ref := envs.Items[i].Spec.Backend.StoreRef
+		if envs.Items[i].Spec.Backend.Type != backendTypeS3 || ref == nil || ref.Name != obj.GetName() {
+			continue
+		}
+		reqs = append(reqs, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(&envs.Items[i])})
+	}
+	return reqs
+}
+
+// getS3Store returns the S3 store for an Environment. Credentials come from
+// its EnvironmentStore: spec.s3.serviceAccountName (workload identity: the
+// controller requests a token for that ServiceAccount, audience
+// sts.amazonaws.com, and assumes the role in its eks.amazonaws.com/role-arn
+// annotation) or the static keys in spec.s3.secretRef. Stores and their
+// credentials live in the Environment's namespace, so each namespace reaches
+// only what its own role or keys allow.
+// It also starts the watcher of the events queue.
 func (r *GitHubEnvironmentReconciler) getS3Store(ctx context.Context, env *kuberikv1alpha1.Environment) (deploymentsAPI, error) {
-	c := env.Spec.Backend.S3
-	if c == nil || c.Bucket == "" || c.Region == "" || c.ServiceAccountName == "" {
-		return nil, errors.New("the s3 backend needs spec.backend.s3 with bucket, region and serviceAccountName")
-	}
-	b := r.s3Backend()
-	sa := &corev1.ServiceAccount{}
-	reader := r.APIReader
-	if reader == nil {
-		reader = r.Client
-	}
-	if err := reader.Get(ctx, types.NamespacedName{Namespace: env.Namespace, Name: c.ServiceAccountName}, sa); err != nil {
-		return nil, fmt.Errorf("failed to get ServiceAccount %s: %w", c.ServiceAccountName, err)
-	}
-	roleARN := sa.Annotations[RoleARNAnnotation]
-	if roleARN == "" {
-		return nil, fmt.Errorf("ServiceAccount %s has no %s annotation", c.ServiceAccountName, RoleARNAnnotation)
-	}
-	key := strings.Join([]string{env.Namespace, c.ServiceAccountName, roleARN, c.Region}, "|")
-	cfg, err := b.roleConfig(ctx, key, c.Region, roleARN, &serviceAccountToken{
-		client: r.Client, namespace: env.Namespace, name: c.ServiceAccountName,
-	}, roleSessionName(env.Namespace, c.ServiceAccountName))
+	l, err := s3LocationOf(ctx, r.Client, env)
 	if err != nil {
 		return nil, err
 	}
-	if c.EventsQueueURL != "" {
-		b.ensureWatcher(c.EventsQueueURL, cfg)
+	b := r.s3Backend()
+	var cfg aws.Config
+	var key string
+	if l.serviceAccountName != "" {
+		cfg, key, err = r.workloadIdentityConfig(ctx, b, env.Namespace, l)
+	} else {
+		cfg, key, err = r.staticKeysConfig(ctx, b, env.Namespace, l)
 	}
-	return b.store(key+"|"+c.Bucket+"|"+s3Prefix(c), cfg, c.Bucket, s3Prefix(c)), nil
+	if err != nil {
+		return nil, err
+	}
+	if l.eventsQueueURL != "" {
+		b.ensureWatcher(l.eventsQueueURL, cfg)
+	}
+	return b.store(strings.Join([]string{key, l.endpoint, l.bucket, l.prefix}, "|"), cfg, l), nil
+}
+
+func (r *GitHubEnvironmentReconciler) reader() client.Reader {
+	if r.APIReader != nil {
+		return r.APIReader
+	}
+	return r.Client
+}
+
+func (r *GitHubEnvironmentReconciler) workloadIdentityConfig(ctx context.Context, b *S3Backend, namespace string, l s3Location) (aws.Config, string, error) {
+	sa := &corev1.ServiceAccount{}
+	if err := r.reader().Get(ctx, types.NamespacedName{Namespace: namespace, Name: l.serviceAccountName}, sa); err != nil {
+		return aws.Config{}, "", fmt.Errorf("failed to get ServiceAccount %s: %w", l.serviceAccountName, err)
+	}
+	roleARN := sa.Annotations[RoleARNAnnotation]
+	if roleARN == "" {
+		return aws.Config{}, "", fmt.Errorf("ServiceAccount %s has no %s annotation", l.serviceAccountName, RoleARNAnnotation)
+	}
+	key := strings.Join([]string{"sa", namespace, l.serviceAccountName, roleARN, l.region}, "|")
+	cfg, err := b.roleConfig(ctx, key, l.region, roleARN, &serviceAccountToken{
+		client: r.Client, namespace: namespace, name: l.serviceAccountName,
+	}, roleSessionName(namespace, l.serviceAccountName))
+	return cfg, key, err
+}
+
+// staticKeysConfig builds credentials from a Secret's accessKeyID,
+// secretAccessKey and optional sessionToken. The Secret's resourceVersion is
+// part of the cache key, so rotated keys are picked up.
+func (r *GitHubEnvironmentReconciler) staticKeysConfig(ctx context.Context, b *S3Backend, namespace string, l s3Location) (aws.Config, string, error) {
+	secret := &corev1.Secret{}
+	if err := r.Get(ctx, types.NamespacedName{Namespace: namespace, Name: l.secret}, secret); err != nil {
+		return aws.Config{}, "", fmt.Errorf("failed to get s3 credentials Secret %s: %w", l.secret, err)
+	}
+	id, key := string(secret.Data["accessKeyID"]), string(secret.Data["secretAccessKey"])
+	if id == "" || key == "" {
+		return aws.Config{}, "", fmt.Errorf("s3 credentials Secret %s needs keys accessKeyID and secretAccessKey", l.secret)
+	}
+	cacheKey := strings.Join([]string{"secret", namespace, l.secret, secret.ResourceVersion, l.region}, "|")
+	b.mu.Lock()
+	cfg, ok := b.configs[cacheKey]
+	b.mu.Unlock()
+	if ok {
+		return cfg, cacheKey, nil
+	}
+	base, err := b.awsConfig(ctx, l.region)
+	if err != nil {
+		return aws.Config{}, "", fmt.Errorf("failed to load AWS configuration: %w", err)
+	}
+	cfg = base.Copy()
+	cfg.Credentials = aws.NewCredentialsCache(credentials.NewStaticCredentialsProvider(id, key, string(secret.Data["sessionToken"])))
+	b.mu.Lock()
+	if b.configs == nil {
+		b.configs = map[string]aws.Config{}
+	}
+	b.configs[cacheKey] = cfg
+	b.mu.Unlock()
+	return cfg, cacheKey, nil
 }
 
 // roleConfig returns the AWS configuration that assumes roleARN with tokens of
@@ -323,16 +431,19 @@ func (r *GitHubEnvironmentReconciler) s3EventsHandler(events chan<- event.Generi
 		}
 		for i := range envs.Items {
 			e := &envs.Items[i]
-			c := e.Spec.Backend.S3
-			if e.Spec.Backend.Type != backendTypeS3 || c == nil {
+			if e.Spec.Backend.Type != backendTypeS3 {
+				continue
+			}
+			l, err := s3LocationOf(ctx, r.Client, e)
+			if err != nil {
 				continue
 			}
 			task := formatDeploymentTask(ensureKuberikPrefix(e.Spec.Name))
 			for _, o := range objects {
-				if o.Bucket != "" && o.Bucket != c.Bucket {
+				if o.Bucket != "" && o.Bucket != l.bucket {
 					continue
 				}
-				owner, repo, t, _, _, ok := s3store.ParseKey(s3Prefix(c), o.Key)
+				owner, repo, t, _, _, ok := s3store.ParseKey(l.prefix, o.Key)
 				if !ok || t != task || owner+"/"+repo != e.Spec.Backend.Project {
 					continue
 				}

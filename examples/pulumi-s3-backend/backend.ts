@@ -9,7 +9,7 @@ export interface ClusterArgs {
 
 /** A namespace that holds Environments using the s3 backend. */
 export interface NamespaceArgs {
-    /** ServiceAccount the Environments name in spec.backend.serviceAccountName. */
+    /** ServiceAccount the EnvironmentStores name in spec.s3.serviceAccountName. */
     serviceAccount?: string;
     /** Projects (spec.backend.project, "<owner>/<repo>") the namespace may read and write. */
     projects: string[];
@@ -23,7 +23,7 @@ export interface NamespaceArgs {
 export interface EnvironmentBackendArgs {
     /** Bucket name. Defaults to an auto-named bucket. */
     bucketName?: string;
-    /** Key prefix, spec.backend.s3.prefix (default environments). */
+    /** Key prefix, the EnvironmentStore's spec.s3.prefix (default environments). */
     prefix?: string;
     /** Clusters by name. Each gets an SQS queue of bucket changes. */
     clusters: Record<string, ClusterArgs>;

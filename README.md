@@ -243,7 +243,10 @@ every cluster shares, instead of the GitHub Deployments API. The reconciler
 logic is the same (the S3 store implements the GitHub Deployments calls the
 controller makes, with the same data), so tiers, sites, waves and ownership
 behave identically; there is just no API rate limit. Like the github backend,
-it is configured entirely on the Environment; the controller has no S3 flags.
+nothing is configured on the controller. Like a Flux `Bucket`, an
+`EnvironmentStore` holds the location and the credentials (resolved in the
+store's own namespace), and Environments refer to a store in their namespace
+with `backend.storeRef`.
 
 ```yaml
 apiVersion: v1
@@ -253,6 +256,21 @@ metadata:
   namespace: payments
   annotations:
     eks.amazonaws.com/role-arn: arn:aws:iam::123456789012:role/kuberik-env-payments
+---
+apiVersion: environments.kuberik.com/v1alpha1
+kind: EnvironmentStore
+metadata:
+  name: default
+  namespace: payments
+spec:
+  s3:
+    bucket: acme-kuberik-environments
+    region: us-east-1
+    prefix: environments            # optional, the default
+    serviceAccountName: kuberik-environments   # or secretRef: {name: s3-keys}
+    # optional: this cluster's SQS queue of the bucket's object events
+    eventsQueueURL: https://sqs.us-east-1.amazonaws.com/123456789012/kuberik-environments-prod
+    # endpoint: https://minio.example.com      # S3-compatible services
 ---
 apiVersion: environments.kuberik.com/v1alpha1
 kind: Environment
@@ -267,13 +285,8 @@ spec:
   backend:
     type: s3
     project: acme/payments
-    s3:
-      bucket: acme-kuberik-environments
-      region: us-east-1
-      prefix: environments            # optional, the default
-      serviceAccountName: kuberik-environments
-      # optional: this cluster's SQS queue of the bucket's object events
-      eventsQueueURL: https://sqs.us-east-1.amazonaws.com/123456789012/kuberik-environments-prod
+    storeRef:
+      name: default
 ```
 
 **Layout.** One JSON object per deployment holding the deployment and its
@@ -285,21 +298,24 @@ update. Reads are cached by ETag: a reconcile costs one LIST per deployment
 name (reused for 5s) plus GETs of objects that changed. All Environments of a
 deployment name, in every cluster, must use the same bucket and prefix.
 
-**Credentials, per namespace.** The controller requests a token (audience
-`sts.amazonaws.com`) for `s3.serviceAccountName` in the Environment's
-namespace and assumes the IAM role in its `eks.amazonaws.com/role-arn`
+**Credentials, per namespace.** With `s3.serviceAccountName`, the controller
+requests a token (audience `sts.amazonaws.com`) for that ServiceAccount in the
+store's namespace and assumes the IAM role in its `eks.amazonaws.com/role-arn`
 annotation. Each namespace's role allows only its own project prefixes (or
 single deployment names), so namespaces cannot touch each other's
 deployments. The ServiceAccount runs no pods, and the controller needs no AWS
 credentials of its own. This needs RBAC to create `serviceaccounts/token`,
-which the manager role includes.
+which the manager role includes. With `s3.secretRef`, the Secret holds static
+keys `accessKeyID`, `secretAccessKey` and optionally `sessionToken` (MinIO, R2).
+There is no cluster-scoped store on purpose: it would need one shared identity,
+or credentials in some fixed namespace.
 
-**Change events (SQS).** With `s3.eventsQueueURL`, the controller (leader only)
+**Change events (SQS).** With the store's `s3.eventsQueueURL`, the controller (leader only)
 long-polls that SQS queue of the bucket's object events (EventBridge, S3
 notifications, or either through SNS) and reconciles the Environments of a
 deployment name as soon as any cluster writes to it. Each cluster needs its own
-queue; Environments of one cluster can share it (one watcher per queue, using
-the credentials of the first Environment naming it, so every namespace role
+queue; the stores of one cluster can share it (one watcher per queue, using
+the credentials of the first store naming it, so every namespace role
 should be allowed to consume it). Without a queue Environments only poll at
 `requeueInterval`; with one, a longer interval (say `10m`) is enough.
 

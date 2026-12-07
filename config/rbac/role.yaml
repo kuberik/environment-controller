@@ -60,6 +60,14 @@ rules:
   - patch
   - update
 - apiGroups:
+  - environments.kuberik.com
+  resources:
+  - environmentstores
+  verbs:
+  - get
+  - list
+  - watch
+- apiGroups:
   - gateway.networking.k8s.io
   resources:
   - gateways

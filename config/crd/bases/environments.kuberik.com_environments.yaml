@@ -48,55 +48,31 @@ spec:
                       repository. For s3 it is the key prefix "<owner>/<repo>/" inside the
                       bucket; IAM policies scope access by it.
                     type: string
-                  s3:
-                    description: S3 configures the s3 backend. Required when type
-                      is s3.
-                    properties:
-                      bucket:
-                        description: |-
-                          Bucket holds the deployments. Every Environment of a deployment name, in
-                          every cluster, must use the same bucket and prefix.
-                        minLength: 3
-                        type: string
-                      eventsQueueURL:
-                        description: |-
-                          EventsQueueURL is an SQS queue receiving the bucket's object events (S3
-                          notifications, through SNS, or EventBridge), in the bucket's region.
-                          When set, a change by any cluster reconciles the Environments of that
-                          deployment name at once; otherwise they poll at requeueInterval. Each
-                          cluster needs its own queue (the controller consumes it), and the
-                          ServiceAccount's role must be allowed to receive and delete messages.
-                        type: string
-                      prefix:
-                        description: Prefix is prepended to every object key. Defaults
-                          to "environments".
-                        type: string
-                      region:
-                        description: Region of the bucket.
-                        minLength: 1
-                        type: string
-                      serviceAccountName:
-                        description: |-
-                          ServiceAccountName is the ServiceAccount (in the Environment's namespace)
-                          whose IAM role is used: the controller requests a token for it (audience
-                          sts.amazonaws.com) and assumes the role named by its
-                          eks.amazonaws.com/role-arn annotation. The ServiceAccount runs no pods.
-                        minLength: 1
-                        type: string
-                    required:
-                    - bucket
-                    - region
-                    - serviceAccountName
-                    type: object
                   secret:
                     description: |-
                       Secret is the name of the Kubernetes Secret containing the backend
                       authentication token (github only; defaults to "github-token").
                     type: string
+                  storeRef:
+                    description: |-
+                      StoreRef names the EnvironmentStore, in the Environment's namespace,
+                      that holds the deployments and their credentials (s3 only).
+                    properties:
+                      name:
+                        default: ""
+                        description: |-
+                          Name of the referent.
+                          This field is effectively required, but due to backwards compatibility is
+                          allowed to be empty. Instances of this type with an empty value here are
+                          almost certainly wrong.
+                          More info: https://kubernetes.io/docs/concepts/overview/working-with-objects/names/#names
+                        type: string
+                    type: object
+                    x-kubernetes-map-type: atomic
                   type:
                     description: |-
                       Type specifies the backend to use: "github" (GitHub Deployments API) or
-                      "s3" (an S3 bucket shared by all clusters, configured in s3).
+                      "s3" (an S3 bucket shared by all clusters, see storeRef).
                     enum:
                     - github
                     - s3
@@ -106,8 +82,8 @@ spec:
                 - type
                 type: object
                 x-kubernetes-validations:
-                - message: s3 backend requires spec.backend.s3
-                  rule: self.type != 's3' || has(self.s3)
+                - message: the s3 backend requires storeRef
+                  rule: self.type != 's3' || has(self.storeRef)
               environment:
                 description: |-
                   Environment is the tier this Environment belongs to. Tiers have a fixed

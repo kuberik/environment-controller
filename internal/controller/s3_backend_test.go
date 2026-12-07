@@ -54,6 +54,18 @@ var _ = Describe("S3 backend", func() {
 		recB   *GitHubEnvironmentReconciler // cluster running prod
 		newRec func(cluster string) *GitHubEnvironmentReconciler
 	)
+	mkStore := func(namespace, name string, mutate func(*kuberikv1alpha1.S3StoreSpec)) {
+		spec := kuberikv1alpha1.S3StoreSpec{
+			Bucket: bucket, Region: "us-east-1", Prefix: prefix, ServiceAccountName: "kuberik-environments",
+		}
+		if mutate != nil {
+			mutate(&spec)
+		}
+		Expect(k8sClient.Create(ctx, &kuberikv1alpha1.EnvironmentStore{
+			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: namespace},
+			Spec:       kuberikv1alpha1.EnvironmentStoreSpec{S3: spec},
+		})).To(Succeed())
+	}
 
 	BeforeEach(func() {
 		mem = s3store.NewMemoryObjects()
@@ -74,11 +86,13 @@ var _ = Describe("S3 backend", func() {
 					LoadAWSConfig: func(_ context.Context, region string) (aws.Config, error) {
 						return aws.Config{Region: region}, nil
 					},
-					NewObjectAPI: func(aws.Config) s3store.ObjectAPI { return mem },
+					NewObjectAPI: func(aws.Config, string) s3store.ObjectAPI { return mem },
 				},
 			}
 		}
 		recA, recB = newRec("cluster-a"), newRec("cluster-b")
+		mkStore(ns, "default", nil)
+		mkStore(nsB, "default", nil)
 	})
 	AfterEach(func() {
 		list := &kuberikv1alpha1.EnvironmentList{}
@@ -125,12 +139,11 @@ var _ = Describe("S3 backend", func() {
 		Expect(k8sClient.Create(ctx, e)).To(Succeed())
 		return e
 	}
-	s3Config := func() *kuberikv1alpha1.S3BackendConfig {
-		return &kuberikv1alpha1.S3BackendConfig{
-			Bucket: bucket, Region: "us-east-1", Prefix: prefix, ServiceAccountName: "kuberik-environments",
+	s3Backend := func() kuberikv1alpha1.BackendConfig {
+		return kuberikv1alpha1.BackendConfig{
+			Type: "s3", Project: "team/app", StoreRef: &corev1.LocalObjectReference{Name: "default"},
 		}
 	}
-	s3Backend := kuberikv1alpha1.BackendConfig{Type: "s3", Project: "team/app", S3: s3Config()}
 	reconcile := func(r *GitHubEnvironmentReconciler, e *kuberikv1alpha1.Environment) {
 		_, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Name: e.Name, Namespace: e.Namespace}})
 		Expect(err).NotTo(HaveOccurred())
@@ -147,8 +160,8 @@ var _ = Describe("S3 backend", func() {
 	It("gates prod in one cluster on what dev baked in another, through the shared bucket", func() {
 		mkRollout(ns, "dev", entry(2, wRevB, "v2"), entry(1, wRevA, "v1"))
 		mkRollout(nsB, "prod", entry(1, wRevA, "v1"))
-		dev := mkEnv(ns, "dev", "dev", "dev", "dev-site", s3Backend)
-		prod := mkEnv(nsB, "prod", "prod", "prod", "prod-site", s3Backend)
+		dev := mkEnv(ns, "dev", "dev", "dev", "dev-site", s3Backend())
+		prod := mkEnv(nsB, "prod", "prod", "prod", "prod-site", s3Backend())
 
 		reconcile(recA, dev)
 		reconcile(recB, prod)
@@ -170,9 +183,9 @@ var _ = Describe("S3 backend", func() {
 	It("maps S3 change events to every Environment of the deployment name", func() {
 		mkRollout(ns, "dev", entry(1, wRevA, "v1"))
 		mkRollout(nsB, "prod")
-		dev := mkEnv(ns, "dev", "dev", "dev", "dev-site", s3Backend)
-		mkEnv(nsB, "prod", "prod", "prod", "prod-site", s3Backend)
-		mkEnv(nsB, "other", "prod", "prod", "x", kuberikv1alpha1.BackendConfig{Type: "s3", Project: "team/other", S3: s3Config()})
+		dev := mkEnv(ns, "dev", "dev", "dev", "dev-site", s3Backend())
+		mkEnv(nsB, "prod", "prod", "prod", "prod-site", s3Backend())
+		mkEnv(nsB, "other", "prod", "prod", "x", func() kuberikv1alpha1.BackendConfig { b := s3Backend(); b.Project = "team/other"; return b }())
 		reconcile(recA, dev)
 
 		events := make(chan event.GenericEvent, 10)
@@ -193,41 +206,85 @@ var _ = Describe("S3 backend", func() {
 		Expect(names).To(ConsistOf("dev", "prod"))
 	})
 
-	It("rejects an s3 Environment without spec.backend.s3", func() {
-		e := &kuberikv1alpha1.Environment{
+	It("rejects an s3 Environment without storeRef, and a store with ambiguous credentials", func() {
+		noStore := s3Backend()
+		noStore.StoreRef = nil
+		Expect(k8sClient.Create(ctx, &kuberikv1alpha1.Environment{
 			ObjectMeta: metav1.ObjectMeta{Name: "bad", Namespace: ns},
 			Spec: kuberikv1alpha1.EnvironmentSpec{
-				RolloutRef: corev1.LocalObjectReference{Name: "r"}, Name: app, Environment: "dev",
-				Backend: kuberikv1alpha1.BackendConfig{Type: "s3", Project: "team/app"},
+				RolloutRef: corev1.LocalObjectReference{Name: "r"}, Name: app, Environment: "dev", Backend: noStore,
 			},
-		}
-		Expect(k8sClient.Create(ctx, e)).To(MatchError(ContainSubstring("s3 backend requires spec.backend.s3")))
+		})).To(MatchError(ContainSubstring("the s3 backend requires storeRef")))
+		Expect(k8sClient.Create(ctx, &kuberikv1alpha1.EnvironmentStore{
+			ObjectMeta: metav1.ObjectMeta{Name: "both", Namespace: ns},
+			Spec: kuberikv1alpha1.EnvironmentStoreSpec{S3: kuberikv1alpha1.S3StoreSpec{
+				Bucket: bucket, Region: "us-east-1", ServiceAccountName: "sa",
+				SecretRef: &corev1.LocalObjectReference{Name: "keys"},
+			}},
+		})).To(MatchError(ContainSubstring("exactly one of secretRef or serviceAccountName")))
 	})
 
-	It("needs a ServiceAccount with an IAM role, and caches stores per role", func() {
-		env := &kuberikv1alpha1.Environment{ObjectMeta: metav1.ObjectMeta{Namespace: ns}, Spec: kuberikv1alpha1.EnvironmentSpec{Backend: s3Backend}}
-		env.Spec.Backend.S3 = s3Config()
-		env.Spec.Backend.S3.ServiceAccountName = "missing"
+	It("reconciles the Environments of a store when it changes", func() {
+		mkEnv(ns, "dev", "dev", "dev", "dev-site", s3Backend())
+		mkEnv(ns, "gh", "dev", "dev", "x", kuberikv1alpha1.BackendConfig{Type: "github", Project: "team/app"})
+		mkEnv(nsB, "prod", "prod", "prod", "prod-site", s3Backend())
+		store := &kuberikv1alpha1.EnvironmentStore{ObjectMeta: metav1.ObjectMeta{Name: "default", Namespace: ns}}
+		reqs := recA.storeToEnvironments(ctx, store)
+		names := make([]string, 0, len(reqs))
+		for _, r := range reqs {
+			names = append(names, r.Name)
+		}
+		Expect(names).To(ConsistOf("dev"), "only Environments in the store's namespace")
+	})
+
+	It("needs the store and a ServiceAccount with an IAM role, and caches stores per role", func() {
+		env := &kuberikv1alpha1.Environment{ObjectMeta: metav1.ObjectMeta{Namespace: ns}, Spec: kuberikv1alpha1.EnvironmentSpec{Backend: s3Backend()}}
+		env.Spec.Backend.StoreRef.Name = "missing"
 		_, err := recA.getBackend(ctx, env)
+		Expect(err).To(MatchError(ContainSubstring("failed to get EnvironmentStore missing")))
+
+		mkStore(ns, "no-sa", func(s *kuberikv1alpha1.S3StoreSpec) { s.ServiceAccountName = "missing" })
+		env.Spec.Backend.StoreRef.Name = "no-sa"
+		_, err = recA.getBackend(ctx, env)
 		Expect(err).To(MatchError(ContainSubstring("failed to get ServiceAccount missing")))
 
 		Expect(k8sClient.Create(ctx, &corev1.ServiceAccount{ObjectMeta: metav1.ObjectMeta{Name: "plain", Namespace: ns}})).To(Succeed())
-		env.Spec.Backend.S3.ServiceAccountName = "plain"
+		mkStore(ns, "plain", func(s *kuberikv1alpha1.S3StoreSpec) { s.ServiceAccountName = "plain" })
+		env.Spec.Backend.StoreRef.Name = "plain"
 		_, err = recA.getBackend(ctx, env)
 		Expect(err).To(MatchError(ContainSubstring(RoleARNAnnotation)))
 
-		env.Spec.Backend.S3 = s3Config()
+		env.Spec.Backend = s3Backend()
 		a, err := recA.getBackend(ctx, env)
 		Expect(err).NotTo(HaveOccurred())
 		b, err := recA.getBackend(ctx, env)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(a).To(BeIdenticalTo(b), "stores are cached per ServiceAccount, role, bucket and prefix")
 
+		mkStore(ns, "other", func(s *kuberikv1alpha1.S3StoreSpec) { s.Bucket = "another-bucket" })
 		other := env.DeepCopy()
-		other.Spec.Backend.S3.Bucket = "another-bucket"
+		other.Spec.Backend.StoreRef.Name = "other"
 		c, err := recA.getBackend(ctx, other)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(c).NotTo(BeIdenticalTo(a))
+	})
+
+	It("uses static keys from a Secret in the store's namespace", func() {
+		mkStore(ns, "keys", func(s *kuberikv1alpha1.S3StoreSpec) {
+			s.ServiceAccountName = ""
+			s.SecretRef = &corev1.LocalObjectReference{Name: "s3-keys"}
+		})
+		env := &kuberikv1alpha1.Environment{ObjectMeta: metav1.ObjectMeta{Namespace: ns}, Spec: kuberikv1alpha1.EnvironmentSpec{Backend: s3Backend()}}
+		env.Spec.Backend.StoreRef.Name = "keys"
+		_, err := recA.getBackend(ctx, env)
+		Expect(err).To(MatchError(ContainSubstring("failed to get s3 credentials Secret s3-keys")))
+
+		Expect(k8sClient.Create(ctx, &corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{Name: "s3-keys", Namespace: ns},
+			Data:       map[string][]byte{"accessKeyID": []byte("id"), "secretAccessKey": []byte("key")},
+		})).To(Succeed())
+		_, err = recA.getBackend(ctx, env)
+		Expect(err).NotTo(HaveOccurred())
 	})
 
 	It("starts one watcher per events queue while started", func() {
@@ -237,9 +294,11 @@ var _ = Describe("S3 backend", func() {
 			Expect(cfg.Region).To(Equal("eu-central-1"), "region comes from the queue URL")
 			return blockingQueue{}
 		}
-		env := &kuberikv1alpha1.Environment{ObjectMeta: metav1.ObjectMeta{Namespace: ns}, Spec: kuberikv1alpha1.EnvironmentSpec{Backend: s3Backend}}
-		env.Spec.Backend.S3 = s3Config()
-		env.Spec.Backend.S3.EventsQueueURL = "https://sqs.eu-central-1.amazonaws.com/123456789012/kuberik-environments-dev"
+		mkStore(ns, "queued", func(s *kuberikv1alpha1.S3StoreSpec) {
+			s.EventsQueueURL = "https://sqs.eu-central-1.amazonaws.com/123456789012/kuberik-environments-dev"
+		})
+		env := &kuberikv1alpha1.Environment{ObjectMeta: metav1.ObjectMeta{Namespace: ns}, Spec: kuberikv1alpha1.EnvironmentSpec{Backend: s3Backend()}}
+		env.Spec.Backend.StoreRef.Name = "queued"
 
 		// Not started (not leader): no watcher.
 		_, err := recA.getBackend(ctx, env)

@@ -159,6 +159,7 @@ type GitHubEnvironmentReconciler struct {
 // +kubebuilder:rbac:groups=environments.kuberik.com,resources=environments,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=environments.kuberik.com,resources=environments/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups=environments.kuberik.com,resources=environments/finalizers,verbs=update
+// +kubebuilder:rbac:groups=environments.kuberik.com,resources=environmentstores,verbs=get;list;watch
 // +kubebuilder:rbac:groups=kuberik.com,resources=rolloutgates,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=kuberik.com,resources=rollouts,verbs=get;list;watch
 // +kubebuilder:rbac:groups=kuberik.com,resources=releaseslices,verbs=get;list;watch
@@ -326,6 +327,10 @@ func (r *GitHubEnvironmentReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		Watches(
 			&kuberikrolloutv1alpha1.Rollout{},
 			handler.EnqueueRequestsFromMapFunc(r.rolloutToEnvironment),
+		).
+		Watches(
+			&kuberikv1alpha1.EnvironmentStore{},
+			handler.EnqueueRequestsFromMapFunc(r.storeToEnvironments),
 		)
 	// S3 change events (SQS queues named by Environments) reconcile the
 	// Environments of a deployment name as soon as any cluster writes to it,

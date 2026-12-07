@@ -1,0 +1,15 @@
+apiVersion: environments.kuberik.com/v1alpha1
+kind: EnvironmentStore
+metadata:
+  labels:
+    app.kubernetes.io/name: environment-controller
+    app.kubernetes.io/managed-by: kustomize
+  name: default
+spec:
+  s3:
+    bucket: my-org-environments
+    region: us-east-1
+    # IAM role from the ServiceAccount's eks.amazonaws.com/role-arn annotation.
+    serviceAccountName: kuberik-environments
+    # Or static keys: secretRef: {name: s3-keys}
+    # eventsQueueURL: https://sqs.us-east-1.amazonaws.com/123456789012/environments-my-cluster

@@ -50,11 +50,11 @@ type EnvironmentRelationship struct {
 	Type RelationshipType `json:"type"`
 }
 
-// BackendConfig contains backend-specific configuration
-// +kubebuilder:validation:XValidation:rule="self.type != 's3' || has(self.s3)",message="s3 backend requires spec.backend.s3"
+// BackendConfig contains backend-specific configuration.
+// +kubebuilder:validation:XValidation:rule="self.type != 's3' || has(self.storeRef)",message="the s3 backend requires storeRef"
 type BackendConfig struct {
 	// Type specifies the backend to use: "github" (GitHub Deployments API) or
-	// "s3" (an S3 bucket shared by all clusters, configured in s3).
+	// "s3" (an S3 bucket shared by all clusters, see storeRef).
 	// +required
 	// +kubebuilder:validation:Enum=github;s3
 	Type string `json:"type"`
@@ -70,44 +70,10 @@ type BackendConfig struct {
 	// +optional
 	Secret string `json:"secret,omitempty"`
 
-	// S3 configures the s3 backend. Required when type is s3.
+	// StoreRef names the EnvironmentStore, in the Environment's namespace,
+	// that holds the deployments and their credentials (s3 only).
 	// +optional
-	S3 *S3BackendConfig `json:"s3,omitempty"`
-}
-
-// S3BackendConfig locates the bucket of the s3 backend and the credentials used for it.
-type S3BackendConfig struct {
-	// Bucket holds the deployments. Every Environment of a deployment name, in
-	// every cluster, must use the same bucket and prefix.
-	// +required
-	// +kubebuilder:validation:MinLength=3
-	Bucket string `json:"bucket"`
-
-	// Region of the bucket.
-	// +required
-	// +kubebuilder:validation:MinLength=1
-	Region string `json:"region"`
-
-	// Prefix is prepended to every object key. Defaults to "environments".
-	// +optional
-	Prefix string `json:"prefix,omitempty"`
-
-	// ServiceAccountName is the ServiceAccount (in the Environment's namespace)
-	// whose IAM role is used: the controller requests a token for it (audience
-	// sts.amazonaws.com) and assumes the role named by its
-	// eks.amazonaws.com/role-arn annotation. The ServiceAccount runs no pods.
-	// +required
-	// +kubebuilder:validation:MinLength=1
-	ServiceAccountName string `json:"serviceAccountName"`
-
-	// EventsQueueURL is an SQS queue receiving the bucket's object events (S3
-	// notifications, through SNS, or EventBridge), in the bucket's region.
-	// When set, a change by any cluster reconciles the Environments of that
-	// deployment name at once; otherwise they poll at requeueInterval. Each
-	// cluster needs its own queue (the controller consumes it), and the
-	// ServiceAccount's role must be allowed to receive and delete messages.
-	// +optional
-	EventsQueueURL string `json:"eventsQueueURL,omitempty"`
+	StoreRef *corev1.LocalObjectReference `json:"storeRef,omitempty"`
 }
 
 // EnvironmentSpec defines the desired state of Environment

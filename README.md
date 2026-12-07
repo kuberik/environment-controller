@@ -69,7 +69,7 @@ spec:
   - `type`: Backend type, `github` or `s3` (see [S3 backend](#s3-backend))
   - `project`: Project identifier, "owner/repo" (for GitHub the repository; for S3 the key prefix inside the bucket)
   - `secret`: Name of the secret containing backend token (github only; default: "github-token")
-  - `serviceAccountName`: ServiceAccount whose IAM role the s3 backend uses (s3 only)
+  - `s3`: bucket, region, optional prefix, ServiceAccount and events queue of the s3 backend (s3 only, see [S3 backend](#s3-backend))
 
 ### Optional Fields
 
@@ -242,7 +242,8 @@ See `config/samples/environment-sites-and-waves.yaml` for a three-site example.
 every cluster shares, instead of the GitHub Deployments API. The reconciler
 logic is the same (the S3 store implements the GitHub Deployments calls the
 controller makes, with the same data), so tiers, sites, waves and ownership
-behave identically; there is just no API rate limit.
+behave identically; there is just no API rate limit. Like the github backend,
+it is configured entirely on the Environment; the controller has no S3 flags.
 
 ```yaml
 apiVersion: v1
@@ -266,7 +267,13 @@ spec:
   backend:
     type: s3
     project: acme/payments
-    serviceAccountName: kuberik-environments
+    s3:
+      bucket: acme-kuberik-environments
+      region: us-east-1
+      prefix: environments            # optional, the default
+      serviceAccountName: kuberik-environments
+      # optional: this cluster's SQS queue of the bucket's object events
+      eventsQueueURL: https://sqs.us-east-1.amazonaws.com/123456789012/kuberik-environments-prod
 ```
 
 **Layout.** One JSON object per deployment holding the deployment and its
@@ -275,38 +282,30 @@ statuses: `<prefix>/<owner>/<repo>/<task>/<environment>/<id>.json`, where task
 `url.PathEscape`d. Deployments are created with `If-None-Match: *`, statuses
 are appended with `If-Match` on the ETag, so concurrent clusters never lose an
 update. Reads are cached by ETag: a reconcile costs one LIST per deployment
-name (reused for 5s) plus GETs of objects that changed.
+name (reused for 5s) plus GETs of objects that changed. All Environments of a
+deployment name, in every cluster, must use the same bucket and prefix.
 
 **Credentials, per namespace.** The controller requests a token (audience
-`sts.amazonaws.com`) for `spec.backend.serviceAccountName` in the Environment's
+`sts.amazonaws.com`) for `s3.serviceAccountName` in the Environment's
 namespace and assumes the IAM role in its `eks.amazonaws.com/role-arn`
 annotation. Each namespace's role allows only its own project prefixes (or
 single deployment names), so namespaces cannot touch each other's
-deployments. The ServiceAccount runs no pods. With
-`--s3-allow-controller-credentials`, Environments without a ServiceAccount use
-the controller's own credentials instead (single-tenant setups). This needs
-RBAC to create `serviceaccounts/token`, which the manager role includes.
+deployments. The ServiceAccount runs no pods, and the controller needs no AWS
+credentials of its own. This needs RBAC to create `serviceaccounts/token`,
+which the manager role includes.
 
-**Change events (SQS).** With `--s3-events-queue-url`, the controller
-long-polls an SQS queue of the bucket's object events (EventBridge, S3
+**Change events (SQS).** With `s3.eventsQueueURL`, the controller (leader only)
+long-polls that SQS queue of the bucket's object events (EventBridge, S3
 notifications, or either through SNS) and reconciles the Environments of a
-deployment name as soon as any cluster writes to it. Each controller needs its
-own queue. Without a queue Environments only poll at `requeueInterval`; with
-one, a longer interval (say `10m`) is enough.
-
-**Controller flags.**
-
-| Flag | Env | Meaning |
-| --- | --- | --- |
-| `--s3-bucket` | `S3_BUCKET` | Bucket; empty disables the s3 backend |
-| `--s3-prefix` | | Key prefix (default `environments`) |
-| `--s3-region` | `S3_REGION` | Bucket region (default: AWS SDK default) |
-| `--s3-events-queue-url` | `S3_EVENTS_QUEUE_URL` | This controller's SQS queue of bucket events |
-| `--s3-allow-controller-credentials` | | Allow Environments without `serviceAccountName` |
+deployment name as soon as any cluster writes to it. Each cluster needs its own
+queue; Environments of one cluster can share it (one watcher per queue, using
+the credentials of the first Environment naming it, so every namespace role
+should be allowed to consume it). Without a queue Environments only poll at
+`requeueInterval`; with one, a longer interval (say `10m`) is enough.
 
 **AWS resources.** [`examples/pulumi-s3-backend`](examples/pulumi-s3-backend)
-is a Pulumi component that creates the bucket, a queue and controller role per
-cluster, and a role per namespace.
+is a Pulumi component that creates the bucket, a queue per cluster, and a role
+per namespace.
 
 **Moving from github to s3.** The bucket starts empty, so the first reconcile
 re-registers every site from its Rollout history. Switch all tiers of a

@@ -13,5 +13,4 @@ const backend = new EnvironmentBackend("kuberik-environments", {
 
 export const bucket = backend.bucket.bucket;
 export const queueUrls = backend.queueUrls;
-export const controllerRoleArns = backend.controllerRoleArns;
 export const namespaceRoleArns = backend.namespaceRoleArns;

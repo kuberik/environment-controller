@@ -9,14 +9,13 @@ It creates:
   notifications on). Deployments live under
   `<prefix>/<owner>/<repo>/<task>/<environment>/<id>.json`.
 - **Per cluster**, an SQS queue fed by an EventBridge rule on the bucket's
-  `Object Created` events, and an IAM role for the controller
-  (`kuberik-env-controller-<cluster>`) that may only consume that queue. The
-  controller itself has no S3 access.
+  `Object Created` events.
 - **Per namespace**, an IAM role (`kuberik-env-<namespace>`) trusted by the
-  namespace's ServiceAccount (default `kuberik-environments`) in every cluster,
-  and allowed to read and write only the namespace's projects, or only some
-  deployment names in them. The controller requests a token for that
-  ServiceAccount and assumes the role for every Environment of the namespace.
+  namespace's ServiceAccount (default `kuberik-environments`) in every cluster.
+  It may read and write only the namespace's projects, or only some deployment
+  names in them, and consume the queues. The controller requests a token for
+  that ServiceAccount and assumes the role for every Environment of the
+  namespace. The controller itself needs no AWS credentials.
 
 ## Use
 
@@ -27,41 +26,29 @@ pulumi stack init prod
 pulumi up
 ```
 
-Then, in each cluster:
+Then, in each namespace of each cluster, create the ServiceAccount and point
+Environments at the bucket and at that cluster's queue:
 
-1. Annotate the controller ServiceAccount with its role and start the
-   controller with the bucket and its queue:
-
-   ```yaml
-   # kuberik-system/environment-controller-manager
-   metadata:
-     annotations:
-       eks.amazonaws.com/role-arn: <controllerRoleArns[cluster]>
-   ---
-   # manager container args
-   - --s3-bucket=<bucket>
-   - --s3-region=<bucket region>
-   - --s3-events-queue-url=<queueUrls[cluster]>
-   ```
-
-2. In each namespace, create the ServiceAccount and point Environments at it:
-
-   ```yaml
-   apiVersion: v1
-   kind: ServiceAccount
-   metadata:
-     name: kuberik-environments
-     annotations:
-       eks.amazonaws.com/role-arn: <namespaceRoleArns[namespace]>
-   ---
-   apiVersion: environments.kuberik.com/v1alpha1
-   kind: Environment
-   spec:
-     backend:
-       type: s3
-       project: acme/payments
-       serviceAccountName: kuberik-environments
-   ```
+```yaml
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: kuberik-environments
+  annotations:
+    eks.amazonaws.com/role-arn: <namespaceRoleArns[namespace]>
+---
+apiVersion: environments.kuberik.com/v1alpha1
+kind: Environment
+spec:
+  backend:
+    type: s3
+    project: acme/payments
+    s3:
+      bucket: <bucket>
+      region: us-east-1
+      serviceAccountName: kuberik-environments
+      eventsQueueURL: <queueUrls[cluster]>   # optional
+```
 
 The ServiceAccount needs no pods; the controller only requests tokens for it.
 

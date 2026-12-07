@@ -8,6 +8,7 @@ import (
 	"sync/atomic"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/service/sqs"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	corev1 "k8s.io/api/core/v1"
@@ -25,6 +26,18 @@ import (
 )
 
 var s3NS int32
+
+// blockingQueue is an SQS queue that never delivers.
+type blockingQueue struct{}
+
+func (blockingQueue) ReceiveMessage(ctx context.Context, _ *sqs.ReceiveMessageInput, _ ...func(*sqs.Options)) (*sqs.ReceiveMessageOutput, error) {
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+
+func (blockingQueue) DeleteMessageBatch(context.Context, *sqs.DeleteMessageBatchInput, ...func(*sqs.Options)) (*sqs.DeleteMessageBatchOutput, error) {
+	return &sqs.DeleteMessageBatchOutput{}, nil
+}
 
 var _ = Describe("S3 backend", func() {
 	const (
@@ -48,11 +61,19 @@ var _ = Describe("S3 backend", func() {
 		nsB = ns + "-b"
 		Expect(k8sClient.Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: ns}})).To(Succeed())
 		Expect(k8sClient.Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: nsB}})).To(Succeed())
+		for _, n := range []string{ns, nsB} {
+			Expect(k8sClient.Create(ctx, &corev1.ServiceAccount{ObjectMeta: metav1.ObjectMeta{
+				Name: "kuberik-environments", Namespace: n,
+				Annotations: map[string]string{RoleARNAnnotation: "arn:aws:iam::123456789012:role/kuberik-env-" + n},
+			}})).To(Succeed())
+		}
 		newRec = func(cluster string) *GitHubEnvironmentReconciler {
 			return &GitHubEnvironmentReconciler{
 				Client: k8sClient, Scheme: scheme.Scheme, ClusterID: cluster,
 				S3: &S3Backend{
-					Bucket: bucket, Prefix: prefix, AllowControllerCredentials: true,
+					LoadAWSConfig: func(_ context.Context, region string) (aws.Config, error) {
+						return aws.Config{Region: region}, nil
+					},
 					NewObjectAPI: func(aws.Config) s3store.ObjectAPI { return mem },
 				},
 			}
@@ -104,7 +125,12 @@ var _ = Describe("S3 backend", func() {
 		Expect(k8sClient.Create(ctx, e)).To(Succeed())
 		return e
 	}
-	s3Backend := kuberikv1alpha1.BackendConfig{Type: "s3", Project: "team/app"}
+	s3Config := func() *kuberikv1alpha1.S3BackendConfig {
+		return &kuberikv1alpha1.S3BackendConfig{
+			Bucket: bucket, Region: "us-east-1", Prefix: prefix, ServiceAccountName: "kuberik-environments",
+		}
+	}
+	s3Backend := kuberikv1alpha1.BackendConfig{Type: "s3", Project: "team/app", S3: s3Config()}
 	reconcile := func(r *GitHubEnvironmentReconciler, e *kuberikv1alpha1.Environment) {
 		_, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Name: e.Name, Namespace: e.Namespace}})
 		Expect(err).NotTo(HaveOccurred())
@@ -146,7 +172,7 @@ var _ = Describe("S3 backend", func() {
 		mkRollout(nsB, "prod")
 		dev := mkEnv(ns, "dev", "dev", "dev", "dev-site", s3Backend)
 		mkEnv(nsB, "prod", "prod", "prod", "prod-site", s3Backend)
-		mkEnv(nsB, "other", "prod", "prod", "x", kuberikv1alpha1.BackendConfig{Type: "s3", Project: "team/other"})
+		mkEnv(nsB, "other", "prod", "prod", "x", kuberikv1alpha1.BackendConfig{Type: "s3", Project: "team/other", S3: s3Config()})
 		reconcile(recA, dev)
 
 		events := make(chan event.GenericEvent, 10)
@@ -167,33 +193,69 @@ var _ = Describe("S3 backend", func() {
 		Expect(names).To(ConsistOf("dev", "prod"))
 	})
 
-	It("requires a ServiceAccount with an IAM role unless controller credentials are allowed", func() {
-		recA.S3.AllowControllerCredentials = false
-		noSA := &kuberikv1alpha1.Environment{ObjectMeta: metav1.ObjectMeta{Namespace: ns}, Spec: kuberikv1alpha1.EnvironmentSpec{Backend: s3Backend}}
-		_, err := recA.getBackend(ctx, noSA)
-		Expect(err).To(MatchError(ContainSubstring("serviceAccountName is required")))
+	It("rejects an s3 Environment without spec.backend.s3", func() {
+		e := &kuberikv1alpha1.Environment{
+			ObjectMeta: metav1.ObjectMeta{Name: "bad", Namespace: ns},
+			Spec: kuberikv1alpha1.EnvironmentSpec{
+				RolloutRef: corev1.LocalObjectReference{Name: "r"}, Name: app, Environment: "dev",
+				Backend: kuberikv1alpha1.BackendConfig{Type: "s3", Project: "team/app"},
+			},
+		}
+		Expect(k8sClient.Create(ctx, e)).To(MatchError(ContainSubstring("s3 backend requires spec.backend.s3")))
+	})
+
+	It("needs a ServiceAccount with an IAM role, and caches stores per role", func() {
+		env := &kuberikv1alpha1.Environment{ObjectMeta: metav1.ObjectMeta{Namespace: ns}, Spec: kuberikv1alpha1.EnvironmentSpec{Backend: s3Backend}}
+		env.Spec.Backend.S3 = s3Config()
+		env.Spec.Backend.S3.ServiceAccountName = "missing"
+		_, err := recA.getBackend(ctx, env)
+		Expect(err).To(MatchError(ContainSubstring("failed to get ServiceAccount missing")))
 
 		Expect(k8sClient.Create(ctx, &corev1.ServiceAccount{ObjectMeta: metav1.ObjectMeta{Name: "plain", Namespace: ns}})).To(Succeed())
-		plain := noSA.DeepCopy()
-		plain.Spec.Backend.ServiceAccountName = "plain"
-		_, err = recA.getBackend(ctx, plain)
+		env.Spec.Backend.S3.ServiceAccountName = "plain"
+		_, err = recA.getBackend(ctx, env)
 		Expect(err).To(MatchError(ContainSubstring(RoleARNAnnotation)))
 
-		Expect(k8sClient.Create(ctx, &corev1.ServiceAccount{ObjectMeta: metav1.ObjectMeta{
-			Name: "deployer", Namespace: ns,
-			Annotations: map[string]string{RoleARNAnnotation: "arn:aws:iam::123456789012:role/env-" + ns},
-		}})).To(Succeed())
-		withRole := noSA.DeepCopy()
-		withRole.Spec.Backend.ServiceAccountName = "deployer"
-		a, err := recA.getBackend(ctx, withRole)
+		env.Spec.Backend.S3 = s3Config()
+		a, err := recA.getBackend(ctx, env)
 		Expect(err).NotTo(HaveOccurred())
-		b, err := recA.getBackend(ctx, withRole)
+		b, err := recA.getBackend(ctx, env)
 		Expect(err).NotTo(HaveOccurred())
-		Expect(a).To(BeIdenticalTo(b), "stores are cached per ServiceAccount and role")
+		Expect(a).To(BeIdenticalTo(b), "stores are cached per ServiceAccount, role, bucket and prefix")
 
-		unconfigured := &GitHubEnvironmentReconciler{Client: k8sClient}
-		_, err = unconfigured.getBackend(ctx, withRole)
-		Expect(err).To(MatchError(ContainSubstring("--s3-bucket")))
+		other := env.DeepCopy()
+		other.Spec.Backend.S3.Bucket = "another-bucket"
+		c, err := recA.getBackend(ctx, other)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(c).NotTo(BeIdenticalTo(a))
+	})
+
+	It("starts one watcher per events queue while started", func() {
+		var started atomic.Int32
+		recA.S3.NewQueueAPI = func(cfg aws.Config) s3store.QueueAPI {
+			started.Add(1)
+			Expect(cfg.Region).To(Equal("eu-central-1"), "region comes from the queue URL")
+			return blockingQueue{}
+		}
+		env := &kuberikv1alpha1.Environment{ObjectMeta: metav1.ObjectMeta{Namespace: ns}, Spec: kuberikv1alpha1.EnvironmentSpec{Backend: s3Backend}}
+		env.Spec.Backend.S3 = s3Config()
+		env.Spec.Backend.S3.EventsQueueURL = "https://sqs.eu-central-1.amazonaws.com/123456789012/kuberik-environments-dev"
+
+		// Not started (not leader): no watcher.
+		_, err := recA.getBackend(ctx, env)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(started.Load()).To(BeZero())
+
+		runCtx, cancel := context.WithCancel(ctx)
+		DeferCleanup(cancel)
+		recA.S3.handle = func(context.Context, []s3store.ObjectRef) {}
+		go func() { _ = recA.S3.Start(runCtx) }()
+		Eventually(func() int32 {
+			_, _ = recA.getBackend(ctx, env)
+			return started.Load()
+		}).Should(Equal(int32(1)))
+		_, _ = recA.getBackend(ctx, env)
+		Consistently(started.Load).Should(Equal(int32(1)))
 	})
 
 	It("names STS sessions within limits", func() {

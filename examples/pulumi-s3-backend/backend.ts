@@ -5,8 +5,6 @@ import * as pulumi from "@pulumi/pulumi";
 export interface ClusterArgs {
     /** ARN of the cluster's IAM OIDC provider (IRSA). */
     oidcProviderArn: pulumi.Input<string>;
-    /** "<namespace>:<name>" of the controller ServiceAccount. */
-    controllerServiceAccount?: string;
 }
 
 /** A namespace that holds Environments using the s3 backend. */
@@ -25,19 +23,18 @@ export interface NamespaceArgs {
 export interface EnvironmentBackendArgs {
     /** Bucket name. Defaults to an auto-named bucket. */
     bucketName?: string;
-    /** Key prefix, the controller's --s3-prefix. */
+    /** Key prefix, spec.backend.s3.prefix (default environments). */
     prefix?: string;
-    /** Clusters by name. Each gets an SQS queue of bucket changes and a controller role. */
+    /** Clusters by name. Each gets an SQS queue of bucket changes. */
     clusters: Record<string, ClusterArgs>;
     /** Namespaces by name. Each gets one IAM role trusted by its ServiceAccount in every cluster. */
     namespaces: Record<string, NamespaceArgs>;
-    /** Prefix of the IAM role names; the namespace or "controller-<cluster>" is appended. */
+    /** Prefix of the IAM role names; the namespace is appended. */
     roleNamePrefix?: string;
     /** How long old object versions are kept (days). */
     noncurrentVersionDays?: number;
 }
 
-export const DEFAULT_CONTROLLER_SERVICE_ACCOUNT = "kuberik-system:environment-controller-manager";
 export const DEFAULT_NAMESPACE_SERVICE_ACCOUNT = "kuberik-environments";
 
 /**
@@ -86,19 +83,16 @@ function issuerOf(oidcProviderArn: pulumi.Input<string>): pulumi.Output<string> 
 /**
  * EnvironmentBackend is the AWS side of the environment-controller's s3
  * backend: one bucket shared by every cluster, an SQS queue of bucket changes
- * per cluster (fed by EventBridge), and IAM roles:
- *
- * - per cluster, a controller role that may consume that cluster's queue
- *   (the controller itself needs no S3 access);
- * - per namespace, a role trusted by the namespace's ServiceAccount in every
- *   cluster, limited to the namespace's project prefixes. The controller
- *   requests a token for that ServiceAccount and assumes the role, so a
- *   namespace can never write another namespace's deployments.
+ * per cluster (fed by EventBridge), and per namespace an IAM role trusted by
+ * the namespace's ServiceAccount in every cluster, limited to the namespace's
+ * project prefixes (plus consuming the queues). The controller requests a
+ * token for that ServiceAccount and assumes the role, so a namespace can never
+ * write another namespace's deployments. The controller itself needs no AWS
+ * credentials.
  */
 export class EnvironmentBackend extends pulumi.ComponentResource {
     public readonly bucket: aws.s3.Bucket;
     public readonly queueUrls: Record<string, pulumi.Output<string>> = {};
-    public readonly controllerRoleArns: Record<string, pulumi.Output<string>> = {};
     public readonly namespaceRoleArns: Record<string, pulumi.Output<string>> = {};
 
     constructor(name: string, args: EnvironmentBackendArgs, opts?: pulumi.ComponentResourceOptions) {
@@ -148,7 +142,8 @@ export class EnvironmentBackend extends pulumi.ComponentResource {
         );
         new aws.s3.BucketNotification(name, { bucket: this.bucket.id, eventbridge: true }, parent);
 
-        for (const [cluster, c] of Object.entries(args.clusters)) {
+        const queueArns: pulumi.Output<string>[] = [];
+        for (const cluster of Object.keys(args.clusters)) {
             const queue = new aws.sqs.Queue(
                 `${name}-${cluster}`,
                 {
@@ -196,59 +191,8 @@ export class EnvironmentBackend extends pulumi.ComponentResource {
                 parent,
             );
 
-            const [saNamespace, saName] = (c.controllerServiceAccount ?? DEFAULT_CONTROLLER_SERVICE_ACCOUNT).split(":");
-            const issuer = issuerOf(c.oidcProviderArn);
-            const controllerRole = new aws.iam.Role(
-                `${name}-controller-${cluster}`,
-                {
-                    name: `${rolePrefix}controller-${cluster}`,
-                    assumeRolePolicy: pulumi.all([c.oidcProviderArn, issuer]).apply(([arn, iss]) =>
-                        JSON.stringify({
-                            Version: "2012-10-17",
-                            Statement: [
-                                {
-                                    Effect: "Allow",
-                                    Principal: { Federated: arn },
-                                    Action: "sts:AssumeRoleWithWebIdentity",
-                                    Condition: {
-                                        StringEquals: {
-                                            [`${iss}:sub`]: `system:serviceaccount:${saNamespace}:${saName}`,
-                                            [`${iss}:aud`]: "sts.amazonaws.com",
-                                        },
-                                    },
-                                },
-                            ],
-                        }),
-                    ),
-                },
-                parent,
-            );
-            new aws.iam.RolePolicy(
-                `${name}-controller-${cluster}`,
-                {
-                    role: controllerRole.id,
-                    policy: queue.arn.apply((queueArn) =>
-                        JSON.stringify({
-                            Version: "2012-10-17",
-                            Statement: [
-                                {
-                                    Effect: "Allow",
-                                    Action: [
-                                        "sqs:ReceiveMessage",
-                                        "sqs:DeleteMessage",
-                                        "sqs:ChangeMessageVisibility",
-                                        "sqs:GetQueueAttributes",
-                                    ],
-                                    Resource: queueArn,
-                                },
-                            ],
-                        }),
-                    ),
-                },
-                parent,
-            );
             this.queueUrls[cluster] = queue.url;
-            this.controllerRoleArns[cluster] = controllerRole.arn;
+            queueArns.push(queue.arn);
         }
 
         const clusters = Object.values(args.clusters);
@@ -284,7 +228,7 @@ export class EnvironmentBackend extends pulumi.ComponentResource {
                 `${name}-${namespace}`,
                 {
                     role: role.id,
-                    policy: this.bucket.arn.apply((bucketArn) =>
+                    policy: pulumi.all([this.bucket.arn, pulumi.all(queueArns)]).apply(([bucketArn, queues]) =>
                         JSON.stringify({
                             Version: "2012-10-17",
                             Statement: [
@@ -299,6 +243,19 @@ export class EnvironmentBackend extends pulumi.ComponentResource {
                                     Resource: bucketArn,
                                     Condition: { StringLike: { "s3:prefix": patterns } },
                                 },
+                                // The controller consumes the cluster's queue
+                                // with the credentials of the first Environment
+                                // naming it.
+                                {
+                                    Effect: "Allow",
+                                    Action: [
+                                        "sqs:ReceiveMessage",
+                                        "sqs:DeleteMessage",
+                                        "sqs:ChangeMessageVisibility",
+                                        "sqs:GetQueueAttributes",
+                                    ],
+                                    Resource: queues,
+                                },
                             ],
                         }),
                     ),
@@ -311,7 +268,6 @@ export class EnvironmentBackend extends pulumi.ComponentResource {
         this.registerOutputs({
             bucket: this.bucket.bucket,
             queueUrls: this.queueUrls,
-            controllerRoleArns: this.controllerRoleArns,
             namespaceRoleArns: this.namespaceRoleArns,
         });
     }

@@ -17,7 +17,6 @@ limitations under the License.
 package main
 
 import (
-	"context"
 	"crypto/tls"
 	"flag"
 	"net/http"
@@ -27,8 +26,6 @@ import (
 	// to ensure that exec-entrypoint and run can make use of them.
 	_ "k8s.io/client-go/plugin/pkg/client/auth"
 
-	awsconfig "github.com/aws/aws-sdk-go-v2/config"
-	"github.com/aws/aws-sdk-go-v2/service/sqs"
 	"k8s.io/apimachinery/pkg/runtime"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
@@ -45,7 +42,6 @@ import (
 	kuberikrolloutv1alpha1 "github.com/kuberik/rollout-controller/api/v1alpha1"
 
 	kuberikv1alpha1 "github.com/kuberik/environment-controller/api/v1alpha1"
-	s3store "github.com/kuberik/environment-controller/internal/backend/s3"
 	"github.com/kuberik/environment-controller/internal/controller"
 	// +kubebuilder:scaffold:imports
 )
@@ -68,8 +64,6 @@ func init() {
 // nolint:gocyclo
 func main() {
 	var defaultSite string
-	var s3Bucket, s3Prefix, s3Region, s3EventsQueueURL string
-	var s3AllowControllerCredentials bool
 	var maxConcurrentReconciles int
 	var metricsAddr string
 	var metricsCertPath, metricsCertName, metricsCertKey string
@@ -103,16 +97,6 @@ func main() {
 	opts := zap.Options{
 		Development: true,
 	}
-	flag.StringVar(&s3Bucket, "s3-bucket", os.Getenv("S3_BUCKET"),
-		"S3 bucket of the s3 Environment backend (shared by every cluster). Empty disables the s3 backend.")
-	flag.StringVar(&s3Prefix, "s3-prefix", "environments", "Key prefix of the s3 backend inside --s3-bucket.")
-	flag.StringVar(&s3Region, "s3-region", os.Getenv("S3_REGION"),
-		"AWS region of --s3-bucket. Empty uses the AWS SDK default (AWS_REGION).")
-	flag.StringVar(&s3EventsQueueURL, "s3-events-queue-url", os.Getenv("S3_EVENTS_QUEUE_URL"),
-		"SQS queue receiving the bucket's object events (S3 notifications, via SNS, or EventBridge). "+
-			"Each controller needs its own queue. Changes then reconcile at once; without it Environments poll.")
-	flag.BoolVar(&s3AllowControllerCredentials, "s3-allow-controller-credentials", false,
-		"Let s3 Environments without spec.backend.serviceAccountName use the controller's own AWS credentials.")
 	opts.BindFlags(flag.CommandLine)
 	flag.Parse()
 
@@ -214,29 +198,6 @@ func main() {
 	baseTransport := http.DefaultTransport.(*http.Transport).Clone()
 	cacheTransport := ghcache.NewMemCache(baseTransport, 10, ghcache.NewRequestThrottlingTimes(0, 0, 0, 0, 0))
 
-	var s3Backend *controller.S3Backend
-	if s3Bucket != "" {
-		var loadOpts []func(*awsconfig.LoadOptions) error
-		if s3Region != "" {
-			loadOpts = append(loadOpts, awsconfig.WithRegion(s3Region))
-		}
-		awsCfg, err := awsconfig.LoadDefaultConfig(context.Background(), loadOpts...)
-		if err != nil {
-			setupLog.Error(err, "unable to load AWS configuration for the s3 backend")
-			os.Exit(1)
-		}
-		s3Backend = &controller.S3Backend{
-			Bucket:                     s3Bucket,
-			Prefix:                     s3Prefix,
-			AWSConfig:                  awsCfg,
-			AllowControllerCredentials: s3AllowControllerCredentials,
-		}
-		if s3EventsQueueURL != "" {
-			s3Backend.Events = &s3store.Watcher{API: sqs.NewFromConfig(awsCfg), QueueURL: s3EventsQueueURL}
-		}
-		setupLog.Info("s3 backend enabled", "bucket", s3Bucket, "prefix", s3Prefix, "eventsQueue", s3EventsQueueURL)
-	}
-
 	if err := (&controller.GitHubEnvironmentReconciler{
 		Client:                  mgr.GetClient(),
 		Scheme:                  mgr.GetScheme(),
@@ -244,7 +205,6 @@ func main() {
 		APIReader:               mgr.GetAPIReader(),
 		DefaultSite:             defaultSite,
 		MaxConcurrentReconciles: maxConcurrentReconciles,
-		S3:                      s3Backend,
 		//nolint:staticcheck // reconciler uses the record.EventRecorder API; migration is separate
 		Recorder: mgr.GetEventRecorderFor("environment-controller"),
 	}).SetupWithManager(mgr); err != nil {

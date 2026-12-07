@@ -3,8 +3,7 @@ config:
   aws:region: us-east-1
   kuberik-environments:bucketName: acme-kuberik-environments
   # Every cluster running an environment-controller with the s3 backend. Each
-  # gets its own SQS queue of bucket change events, and its controller an IAM
-  # role that may read that queue.
+  # gets its own SQS queue of bucket change events.
   kuberik-environments:clusters:
     dev:
       oidcProviderArn: arn:aws:iam::123456789012:oidc-provider/oidc.eks.us-east-1.amazonaws.com/id/AAAA

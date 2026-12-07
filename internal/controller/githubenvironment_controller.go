@@ -150,8 +150,10 @@ type GitHubEnvironmentReconciler struct {
 	// Recorder emits events (optional; nil disables events).
 	Recorder record.EventRecorder
 
-	// S3 configures the s3 backend (cmd/main.go --s3-*). Nil disables it.
-	S3 *S3Backend
+	// S3 is the runtime of the s3 backend (clients, queue watchers). Its
+	// configuration lives on each Environment. Nil means a default one.
+	S3     *S3Backend
+	s3Once sync.Once
 }
 
 // +kubebuilder:rbac:groups=environments.kuberik.com,resources=environments,verbs=get;list;watch;create;update;patch;delete
@@ -325,15 +327,15 @@ func (r *GitHubEnvironmentReconciler) SetupWithManager(mgr ctrl.Manager) error {
 			&kuberikrolloutv1alpha1.Rollout{},
 			handler.EnqueueRequestsFromMapFunc(r.rolloutToEnvironment),
 		)
-	// S3 change events (SQS) reconcile the Environments of a deployment name as
-	// soon as any cluster writes to it, instead of at the next requeue.
-	if r.S3 != nil && r.S3.Events != nil {
-		events := make(chan event.GenericEvent, 1024)
-		r.S3.Events.Handle = r.s3EventsHandler(events)
-		b = b.WatchesRawSource(source.Channel(events, &handler.EnqueueRequestForObject{}))
-		if err := mgr.Add(r.S3.Events); err != nil {
-			return err
-		}
+	// S3 change events (SQS queues named by Environments) reconcile the
+	// Environments of a deployment name as soon as any cluster writes to it,
+	// instead of at the next requeue.
+	s3 := r.s3Backend()
+	events := make(chan event.GenericEvent, 1024)
+	s3.handle = r.s3EventsHandler(events)
+	b = b.WatchesRawSource(source.Channel(events, &handler.EnqueueRequestForObject{}))
+	if err := mgr.Add(s3); err != nil {
+		return err
 	}
 	// The ReleaseSlice catalogue is optional. Watch it at once when the kind is
 	// served; otherwise start lazily: poll discovery and add the watch when the

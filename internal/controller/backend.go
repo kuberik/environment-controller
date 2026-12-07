@@ -21,12 +21,15 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"strings"
 	"sync"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
+	awsconfig "github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/credentials/stscreds"
 	awss3 "github.com/aws/aws-sdk-go-v2/service/s3"
+	"github.com/aws/aws-sdk-go-v2/service/sqs"
 	"github.com/aws/aws-sdk-go-v2/service/sts"
 	"github.com/google/go-github/v62/github"
 	authenticationv1 "k8s.io/api/authentication/v1"
@@ -65,6 +68,8 @@ const (
 	RoleARNAnnotation = "eks.amazonaws.com/role-arn"
 	// s3TokenAudience is the audience of ServiceAccount tokens exchanged with STS.
 	s3TokenAudience = "sts.amazonaws.com"
+	// defaultS3Prefix is the key prefix when spec.backend.s3.prefix is empty.
+	defaultS3Prefix = "environments"
 	// s3TokenExpiration is the lifetime of requested ServiceAccount tokens.
 	s3TokenExpiration = time.Hour
 	// tokenRequestTimeout bounds one TokenRequest call.
@@ -76,32 +81,54 @@ func supportedBackend(t string) bool {
 	return t == backendTypeGitHub || t == backendTypeS3
 }
 
-// S3Backend configures the "s3" Environment backend.
+// S3Backend is the runtime of the "s3" Environment backend. Everything about
+// the bucket (name, region, prefix, credentials, events queue) comes from each
+// Environment's spec.backend.s3; this only caches clients and runs the event
+// watchers. It is a leader-only manager Runnable: queue watchers run while it
+// is started.
 type S3Backend struct {
-	// Bucket holds the deployments of every Environment using the s3 backend.
-	Bucket string
-	// Prefix is prepended to every object key.
-	Prefix string
-	// AWSConfig is the controller's own AWS configuration (region, and the
-	// credentials used when AllowControllerCredentials is set).
-	AWSConfig aws.Config
-	// AllowControllerCredentials lets Environments without
-	// spec.backend.serviceAccountName use the controller's own AWS credentials.
-	// Off by default: every namespace then needs its own IAM role, so IAM
-	// decides which project prefixes a namespace may touch.
-	AllowControllerCredentials bool
+	// LoadAWSConfig returns the base AWS configuration for a region (tests
+	// inject one). Nil means config.LoadDefaultConfig with that region.
+	LoadAWSConfig func(ctx context.Context, region string) (aws.Config, error)
 	// NewObjectAPI builds the S3 client for a configuration (tests inject a
 	// fake). Nil means s3.NewFromConfig.
 	NewObjectAPI func(aws.Config) s3store.ObjectAPI
-	// Events, when set, is started with the manager and turns S3 change events
-	// into reconciles of the affected Environments.
-	Events *s3store.Watcher
+	// NewQueueAPI builds the SQS client for a configuration. Nil means sqs.NewFromConfig.
+	NewQueueAPI func(aws.Config) s3store.QueueAPI
 
-	mu     sync.Mutex
-	stores map[string]*s3store.Store
+	mu       sync.Mutex
+	stores   map[string]*s3store.Store
+	configs  map[string]aws.Config // credentials per namespace/ServiceAccount/role/region
+	watchers map[string]bool       // queue URL -> watcher running
+	ctx      context.Context       // set while started
+	handle   func(context.Context, []s3store.ObjectRef)
 }
 
-func (b *S3Backend) store(key string, cfg aws.Config) *s3store.Store {
+// NeedLeaderElection implements manager.LeaderElectionRunnable: queue messages
+// are consumed by the leader only.
+func (b *S3Backend) NeedLeaderElection() bool { return true }
+
+// Start implements manager.Runnable.
+func (b *S3Backend) Start(ctx context.Context) error {
+	b.mu.Lock()
+	b.ctx = ctx
+	b.mu.Unlock()
+	<-ctx.Done()
+	b.mu.Lock()
+	b.ctx = nil
+	b.watchers = nil
+	b.mu.Unlock()
+	return nil
+}
+
+func (b *S3Backend) awsConfig(ctx context.Context, region string) (aws.Config, error) {
+	if b.LoadAWSConfig != nil {
+		return b.LoadAWSConfig(ctx, region)
+	}
+	return awsconfig.LoadDefaultConfig(ctx, awsconfig.WithRegion(region))
+}
+
+func (b *S3Backend) store(key string, cfg aws.Config, bucket, prefix string) *s3store.Store {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if b.stores == nil {
@@ -116,9 +143,37 @@ func (b *S3Backend) store(key string, cfg aws.Config) *s3store.Store {
 	} else {
 		api = awss3.NewFromConfig(cfg)
 	}
-	s := s3store.NewStore(api, b.Bucket, b.Prefix)
+	s := s3store.NewStore(api, bucket, prefix)
 	b.stores[key] = s
 	return s
+}
+
+var queueRegion = regexp.MustCompile(`^https://sqs[.-]([a-z0-9-]+)\.amazonaws\.com/`)
+
+// ensureWatcher starts one watcher per queue URL while the backend is started,
+// with the credentials of the first Environment that names the queue.
+func (b *S3Backend) ensureWatcher(queueURL string, cfg aws.Config) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.ctx == nil || b.handle == nil || b.watchers[queueURL] {
+		return
+	}
+	if b.watchers == nil {
+		b.watchers = map[string]bool{}
+	}
+	b.watchers[queueURL] = true
+	cfg = cfg.Copy()
+	if m := queueRegion.FindStringSubmatch(queueURL); m != nil {
+		cfg.Region = m[1]
+	}
+	var api s3store.QueueAPI
+	if b.NewQueueAPI != nil {
+		api = b.NewQueueAPI(cfg)
+	} else {
+		api = sqs.NewFromConfig(cfg)
+	}
+	w := &s3store.Watcher{API: api, QueueURL: queueURL, Handle: b.handle}
+	go func(ctx context.Context) { _ = w.Start(ctx) }(b.ctx)
 }
 
 // getBackend returns the deployment store of an Environment's backend.
@@ -137,48 +192,86 @@ func (r *GitHubEnvironmentReconciler) getBackend(ctx context.Context, env *kuber
 	}
 }
 
+// s3Prefix is the effective key prefix of an s3 backend config.
+func s3Prefix(c *kuberikv1alpha1.S3BackendConfig) string {
+	if c.Prefix == "" {
+		return defaultS3Prefix
+	}
+	return c.Prefix
+}
+
 // getS3Store returns the S3 store for an Environment, with the credentials of
-// spec.backend.serviceAccountName: the controller requests a token for that
+// spec.backend.s3.serviceAccountName: the controller requests a token for that
 // ServiceAccount (audience sts.amazonaws.com) and exchanges it for the IAM role
 // in its eks.amazonaws.com/role-arn annotation, so each namespace reaches only
-// what its own role allows.
+// what its own role allows. It also starts the watcher of the events queue.
 func (r *GitHubEnvironmentReconciler) getS3Store(ctx context.Context, env *kuberikv1alpha1.Environment) (deploymentsAPI, error) {
-	b := r.S3
-	if b == nil || b.Bucket == "" {
-		return nil, errors.New("the s3 backend is not configured on this controller (--s3-bucket)")
+	c := env.Spec.Backend.S3
+	if c == nil || c.Bucket == "" || c.Region == "" || c.ServiceAccountName == "" {
+		return nil, errors.New("the s3 backend needs spec.backend.s3 with bucket, region and serviceAccountName")
 	}
-	saName := env.Spec.Backend.ServiceAccountName
-	if saName == "" {
-		if !b.AllowControllerCredentials {
-			return nil, errors.New("spec.backend.serviceAccountName is required for the s3 backend")
-		}
-		return b.store("controller", b.AWSConfig), nil
-	}
+	b := r.s3Backend()
 	sa := &corev1.ServiceAccount{}
 	reader := r.APIReader
 	if reader == nil {
 		reader = r.Client
 	}
-	if err := reader.Get(ctx, types.NamespacedName{Namespace: env.Namespace, Name: saName}, sa); err != nil {
-		return nil, fmt.Errorf("failed to get ServiceAccount %s: %w", saName, err)
+	if err := reader.Get(ctx, types.NamespacedName{Namespace: env.Namespace, Name: c.ServiceAccountName}, sa); err != nil {
+		return nil, fmt.Errorf("failed to get ServiceAccount %s: %w", c.ServiceAccountName, err)
 	}
 	roleARN := sa.Annotations[RoleARNAnnotation]
 	if roleARN == "" {
-		return nil, fmt.Errorf("ServiceAccount %s has no %s annotation", saName, RoleARNAnnotation)
+		return nil, fmt.Errorf("ServiceAccount %s has no %s annotation", c.ServiceAccountName, RoleARNAnnotation)
 	}
-	key := env.Namespace + "/" + saName + "/" + roleARN
+	key := strings.Join([]string{env.Namespace, c.ServiceAccountName, roleARN, c.Region}, "|")
+	cfg, err := b.roleConfig(ctx, key, c.Region, roleARN, &serviceAccountToken{
+		client: r.Client, namespace: env.Namespace, name: c.ServiceAccountName,
+	}, roleSessionName(env.Namespace, c.ServiceAccountName))
+	if err != nil {
+		return nil, err
+	}
+	if c.EventsQueueURL != "" {
+		b.ensureWatcher(c.EventsQueueURL, cfg)
+	}
+	return b.store(key+"|"+c.Bucket+"|"+s3Prefix(c), cfg, c.Bucket, s3Prefix(c)), nil
+}
+
+// roleConfig returns the AWS configuration that assumes roleARN with tokens of
+// a ServiceAccount, cached per key so credentials are refreshed, not re-created.
+func (b *S3Backend) roleConfig(ctx context.Context, key, region, roleARN string, token stscreds.IdentityTokenRetriever, session string) (aws.Config, error) {
 	b.mu.Lock()
-	s, ok := b.stores[key]
+	cfg, ok := b.configs[key]
 	b.mu.Unlock()
 	if ok {
-		return s, nil
+		return cfg, nil
 	}
-	cfg := b.AWSConfig.Copy()
-	retriever := &serviceAccountToken{client: r.Client, namespace: env.Namespace, name: saName}
-	provider := stscreds.NewWebIdentityRoleProvider(sts.NewFromConfig(b.AWSConfig), roleARN, retriever,
-		func(o *stscreds.WebIdentityRoleOptions) { o.RoleSessionName = roleSessionName(env.Namespace, saName) })
-	cfg.Credentials = aws.NewCredentialsCache(provider)
-	return b.store(key, cfg), nil
+	base, err := b.awsConfig(ctx, region)
+	if err != nil {
+		return aws.Config{}, fmt.Errorf("failed to load AWS configuration: %w", err)
+	}
+	cfg = base.Copy()
+	cfg.Credentials = aws.NewCredentialsCache(stscreds.NewWebIdentityRoleProvider(sts.NewFromConfig(base), roleARN, token,
+		func(o *stscreds.WebIdentityRoleOptions) { o.RoleSessionName = session }))
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.configs == nil {
+		b.configs = map[string]aws.Config{}
+	}
+	if existing, ok := b.configs[key]; ok {
+		return existing, nil
+	}
+	b.configs[key] = cfg
+	return cfg, nil
+}
+
+// s3Backend returns the S3 runtime, creating it on first use.
+func (r *GitHubEnvironmentReconciler) s3Backend() *S3Backend {
+	r.s3Once.Do(func() {
+		if r.S3 == nil {
+			r.S3 = &S3Backend{}
+		}
+	})
+	return r.S3
 }
 
 var sessionNameInvalid = regexp.MustCompile(`[^\w+=,.@-]`)
@@ -215,23 +308,12 @@ func (t *serviceAccountToken) GetIdentityToken() ([]byte, error) {
 	return []byte(tr.Status.Token), nil
 }
 
-// s3EventsHandler returns the Handle function of the S3 event watcher: it maps
-// changed objects to the Environments that read them (same project and
-// deployment name, across every tier) and sends them to events.
+// s3EventsHandler returns the Handle function of the queue watchers: it maps
+// changed objects to the Environments that read them (same bucket, prefix,
+// project and deployment name, across every tier) and sends them to events.
 func (r *GitHubEnvironmentReconciler) s3EventsHandler(events chan<- event.GenericEvent) func(context.Context, []s3store.ObjectRef) {
 	return func(ctx context.Context, objects []s3store.ObjectRef) {
-		type taskKey struct{ project, task string }
-		changed := map[taskKey]bool{}
-		for _, o := range objects {
-			if o.Bucket != "" && o.Bucket != r.S3.Bucket {
-				continue
-			}
-			owner, repo, task, _, _, ok := s3store.ParseKey(r.S3.Prefix, o.Key)
-			if ok {
-				changed[taskKey{owner + "/" + repo, task}] = true
-			}
-		}
-		if len(changed) == 0 {
+		if len(objects) == 0 {
 			return
 		}
 		envs := &kuberikv1alpha1.EnvironmentList{}
@@ -241,15 +323,25 @@ func (r *GitHubEnvironmentReconciler) s3EventsHandler(events chan<- event.Generi
 		}
 		for i := range envs.Items {
 			e := &envs.Items[i]
-			if e.Spec.Backend.Type != backendTypeS3 {
+			c := e.Spec.Backend.S3
+			if e.Spec.Backend.Type != backendTypeS3 || c == nil {
 				continue
 			}
-			if changed[taskKey{e.Spec.Backend.Project, formatDeploymentTask(ensureKuberikPrefix(e.Spec.Name))}] {
+			task := formatDeploymentTask(ensureKuberikPrefix(e.Spec.Name))
+			for _, o := range objects {
+				if o.Bucket != "" && o.Bucket != c.Bucket {
+					continue
+				}
+				owner, repo, t, _, _, ok := s3store.ParseKey(s3Prefix(c), o.Key)
+				if !ok || t != task || owner+"/"+repo != e.Spec.Backend.Project {
+					continue
+				}
 				select {
 				case events <- event.GenericEvent{Object: e}:
 				case <-ctx.Done():
 					return
 				}
+				break
 			}
 		}
 	}

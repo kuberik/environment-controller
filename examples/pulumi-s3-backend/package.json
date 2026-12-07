@@ -1,0 +1,13 @@
+{
+    "name": "kuberik-environments",
+    "main": "index.ts",
+    "private": true,
+    "devDependencies": {
+        "@types/node": "^22.0.0",
+        "typescript": "^5.9.3"
+    },
+    "dependencies": {
+        "@pulumi/aws": "^7.0.0",
+        "@pulumi/pulumi": "^3.200.0"
+    }
+}

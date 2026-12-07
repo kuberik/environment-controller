@@ -4,7 +4,7 @@ A Kubernetes controller that orders environments by fixed tiers (dev, test, stag
 
 ## Features
 
-- **Multi-Backend Support**: Generic Environment API that can support multiple backends (currently GitHub)
+- **Multi-Backend Support**: GitHub Deployments API, or an S3 bucket shared by all clusters (see [S3 backend](#s3-backend))
 - **GitHub Deployment Integration**: Creates and manages GitHub deployments for Environment resources
 - **Tier Ordering**: Environments are gated by a fixed tier order (dev, test, staging, prod); no per-object configuration
 - **Sites and Waves**: One environment can run in several clusters (sites) that roll out in ordered waves, one owner per site
@@ -66,9 +66,10 @@ spec:
 - `name`: Name of the deployment (the "kuberik" prefix will be automatically added for GitHub backend)
 - `environment`: The tier of this environment, one of `dev`, `development`, `test`, `qa`, `staging`, `stage`, `preprod`, `prod`, `production` (see [Tier ordering](#tier-ordering)). Other values are rejected by validation.
 - `backend`: Backend-specific configuration
-  - `type`: Backend type (currently only "github" is supported)
-  - `project`: Project identifier (for GitHub: "owner/repo")
-  - `secret`: Name of the secret containing backend token (optional, default: "github-token" for GitHub)
+  - `type`: Backend type, `github` or `s3` (see [S3 backend](#s3-backend))
+  - `project`: Project identifier, "owner/repo" (for GitHub the repository; for S3 the key prefix inside the bucket)
+  - `secret`: Name of the secret containing backend token (github only; default: "github-token")
+  - `serviceAccountName`: ServiceAccount whose IAM role the s3 backend uses (s3 only)
 
 ### Optional Fields
 
@@ -234,6 +235,82 @@ Large fleets multiply the status lists by the number of sites. The budget relies
 - Dashboard UI for sites, waves and the conditions above.
 
 See `config/samples/environment-sites-and-waves.yaml` for a three-site example.
+
+## S3 backend
+
+`backend.type: s3` keeps deployments and their statuses in one S3 bucket that
+every cluster shares, instead of the GitHub Deployments API. The reconciler
+logic is the same (the S3 store implements the GitHub Deployments calls the
+controller makes, with the same data), so tiers, sites, waves and ownership
+behave identically; there is just no API rate limit.
+
+```yaml
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: kuberik-environments
+  namespace: payments
+  annotations:
+    eks.amazonaws.com/role-arn: arn:aws:iam::123456789012:role/kuberik-env-payments
+---
+apiVersion: environments.kuberik.com/v1alpha1
+kind: Environment
+metadata:
+  name: payments
+  namespace: payments
+spec:
+  rolloutRef:
+    name: payments
+  name: payments
+  environment: prod
+  backend:
+    type: s3
+    project: acme/payments
+    serviceAccountName: kuberik-environments
+```
+
+**Layout.** One JSON object per deployment holding the deployment and its
+statuses: `<prefix>/<owner>/<repo>/<task>/<environment>/<id>.json`, where task
+(`deploy:kuberik/<name>`) and environment (`kuberik/<name>/<tier>`) are
+`url.PathEscape`d. Deployments are created with `If-None-Match: *`, statuses
+are appended with `If-Match` on the ETag, so concurrent clusters never lose an
+update. Reads are cached by ETag: a reconcile costs one LIST per deployment
+name (reused for 5s) plus GETs of objects that changed.
+
+**Credentials, per namespace.** The controller requests a token (audience
+`sts.amazonaws.com`) for `spec.backend.serviceAccountName` in the Environment's
+namespace and assumes the IAM role in its `eks.amazonaws.com/role-arn`
+annotation. Each namespace's role allows only its own project prefixes (or
+single deployment names), so namespaces cannot touch each other's
+deployments. The ServiceAccount runs no pods. With
+`--s3-allow-controller-credentials`, Environments without a ServiceAccount use
+the controller's own credentials instead (single-tenant setups). This needs
+RBAC to create `serviceaccounts/token`, which the manager role includes.
+
+**Change events (SQS).** With `--s3-events-queue-url`, the controller
+long-polls an SQS queue of the bucket's object events (EventBridge, S3
+notifications, or either through SNS) and reconciles the Environments of a
+deployment name as soon as any cluster writes to it. Each controller needs its
+own queue. Without a queue Environments only poll at `requeueInterval`; with
+one, a longer interval (say `10m`) is enough.
+
+**Controller flags.**
+
+| Flag | Env | Meaning |
+| --- | --- | --- |
+| `--s3-bucket` | `S3_BUCKET` | Bucket; empty disables the s3 backend |
+| `--s3-prefix` | | Key prefix (default `environments`) |
+| `--s3-region` | `S3_REGION` | Bucket region (default: AWS SDK default) |
+| `--s3-events-queue-url` | `S3_EVENTS_QUEUE_URL` | This controller's SQS queue of bucket events |
+| `--s3-allow-controller-credentials` | | Allow Environments without `serviceAccountName` |
+
+**AWS resources.** [`examples/pulumi-s3-backend`](examples/pulumi-s3-backend)
+is a Pulumi component that creates the bucket, a queue and controller role per
+cluster, and a role per namespace.
+
+**Moving from github to s3.** The bucket starts empty, so the first reconcile
+re-registers every site from its Rollout history. Switch all tiers of a
+deployment name together: an s3 Environment does not see GitHub deployments.
 
 ## GitHub Token Secret
 

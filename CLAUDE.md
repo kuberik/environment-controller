@@ -185,6 +185,10 @@ type EnvironmentStatus struct {
 }
 ```
 
+## S3 Backend
+
+`backend.type: s3` (`internal/backend/s3`): `Store` implements the five GitHub Deployments calls of `deploymentsAPI` (`internal/controller/backend.go`) on an S3 bucket, so all reconciler logic is shared. Credentials per Environment come from `spec.backend.serviceAccountName` (TokenRequest + AssumeRoleWithWebIdentity). `Watcher` turns SQS S3 events into reconciles. AWS example: `examples/pulumi-s3-backend`.
+
 ## Adding New Backends
 
 To add a new backend (e.g., Slack, PagerDuty):

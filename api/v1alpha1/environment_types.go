@@ -52,18 +52,31 @@ type EnvironmentRelationship struct {
 
 // BackendConfig contains backend-specific configuration
 type BackendConfig struct {
-	// Type specifies the backend to use (e.g., "github")
+	// Type specifies the backend to use: "github" (GitHub Deployments API) or
+	// "s3" (an S3 bucket shared by all clusters, configured on the controller
+	// with --s3-bucket).
 	// +required
-	// +kubebuilder:validation:Enum=github
+	// +kubebuilder:validation:Enum=github;s3
 	Type string `json:"type"`
 
-	// Project is the project identifier (backend-specific format, e.g., "owner/repo" for GitHub)
+	// Project is the project identifier, "<owner>/<repo>". For github it is the
+	// repository. For s3 it is the key prefix "<owner>/<repo>/" inside the
+	// bucket; IAM policies scope access by it.
 	// +required
 	Project string `json:"project"`
 
-	// Secret is the name of the Kubernetes Secret containing the backend authentication token
+	// Secret is the name of the Kubernetes Secret containing the backend
+	// authentication token (github only; defaults to "github-token").
 	// +optional
 	Secret string `json:"secret,omitempty"`
+
+	// ServiceAccountName is the ServiceAccount (in the Environment's namespace)
+	// whose IAM role the s3 backend uses: the controller requests a token for
+	// it and assumes the role named by its eks.amazonaws.com/role-arn
+	// annotation. Required for s3 unless the controller runs with
+	// --s3-allow-controller-credentials. Ignored by github.
+	// +optional
+	ServiceAccountName string `json:"serviceAccountName,omitempty"`
 }
 
 // EnvironmentSpec defines the desired state of Environment

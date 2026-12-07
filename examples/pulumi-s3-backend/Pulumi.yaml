@@ -1,0 +1,6 @@
+name: kuberik-environments
+description: S3 + SQS backend for the kuberik environment-controller
+runtime:
+  name: nodejs
+  options:
+    packagemanager: npm

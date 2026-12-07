@@ -221,7 +221,7 @@ func (r *GitHubEnvironmentReconciler) ownSitesByEnv(current *kuberikv1alpha1.Env
 // environment with a local Environment resource shows that resource's site; any
 // other environment shows its lowest-wave registered site (ties: lowest name),
 // or nothing when every site is deregistered.
-func (r *GitHubEnvironmentReconciler) displayDeployments(ctx context.Context, gh *github.Client, owner, repo, envName string, deps []*github.Deployment, ownSites map[string]string) []*github.Deployment {
+func (r *GitHubEnvironmentReconciler) displayDeployments(ctx context.Context, gh deploymentsAPI, owner, repo, envName string, deps []*github.Deployment, ownSites map[string]string) []*github.Deployment {
 	type siteInfo struct {
 		wave int32
 		id   int64
@@ -278,7 +278,7 @@ func (r *GitHubEnvironmentReconciler) displayDeployments(ctx context.Context, gh
 
 // listEnvDeployments lists deployments of one GitHub environment, newest first,
 // paginated and capped at maxDeploymentPages x deploymentsPerPage.
-func (r *GitHubEnvironmentReconciler) listEnvDeployments(ctx context.Context, gh *github.Client, owner, repo, task, formattedEnv string) ([]*github.Deployment, error) {
+func (r *GitHubEnvironmentReconciler) listEnvDeployments(ctx context.Context, gh deploymentsAPI, owner, repo, task, formattedEnv string) ([]*github.Deployment, error) {
 	cache := reconcileCacheFrom(ctx)
 	key := listCacheKey(task, formattedEnv)
 	if l, ok := cache.getList(key); ok {
@@ -291,7 +291,7 @@ func (r *GitHubEnvironmentReconciler) listEnvDeployments(ctx context.Context, gh
 		ListOptions: github.ListOptions{PerPage: deploymentsPerPage},
 	}
 	for page := 0; page < maxDeploymentPages; page++ {
-		deps, resp, err := gh.Repositories.ListDeployments(ctx, owner, repo, opts)
+		deps, resp, err := gh.ListDeployments(ctx, owner, repo, opts)
 		if err != nil {
 			return nil, fmt.Errorf("failed to list deployments for %s: %w", formattedEnv, err)
 		}
@@ -318,7 +318,7 @@ func bakeOf(statuses []*github.DeploymentStatus) string {
 // listTierDeployments lists the deployments of every alias of a tier (the GitHub
 // environment keeps the name written in spec, so "prod" and "production" are
 // separate GitHub environments of one tier), newest first.
-func (r *GitHubEnvironmentReconciler) listTierDeployments(ctx context.Context, gh *github.Client, owner, repo, task, deploymentName, tier string) ([]*github.Deployment, error) {
+func (r *GitHubEnvironmentReconciler) listTierDeployments(ctx context.Context, gh deploymentsAPI, owner, repo, task, deploymentName, tier string) ([]*github.Deployment, error) {
 	var all []*github.Deployment
 	for _, alias := range wave.Aliases(tier) {
 		deps, err := r.listEnvDeployments(ctx, gh, owner, repo, task, formatDeploymentEnvironment(deploymentName, alias))
@@ -336,7 +336,7 @@ func (r *GitHubEnvironmentReconciler) listTierDeployments(ctx context.Context, g
 // Call budget: one status fetch per deployment in the newest-deploymentsPerSite
 // window of every site, shared with history building through the per-reconcile
 // cache. Nothing is fetched per member beyond that window.
-func (r *GitHubEnvironmentReconciler) membersOf(ctx context.Context, gh *github.Client, owner, repo, tier string, deps []*github.Deployment) ([]wave.Member, error) {
+func (r *GitHubEnvironmentReconciler) membersOf(ctx context.Context, gh deploymentsAPI, owner, repo, tier string, deps []*github.Deployment) ([]wave.Member, error) {
 	var members []wave.Member
 	bySite := map[string][]*github.Deployment{}
 	for _, d := range deps {
@@ -385,7 +385,7 @@ func (r *GitHubEnvironmentReconciler) membersOf(ctx context.Context, gh *github.
 }
 
 // readMembers reads the members of one tier from GitHub (all aliases).
-func (r *GitHubEnvironmentReconciler) readMembers(ctx context.Context, gh *github.Client, owner, repo, deploymentName, tier string) ([]wave.Member, error) {
+func (r *GitHubEnvironmentReconciler) readMembers(ctx context.Context, gh deploymentsAPI, owner, repo, deploymentName, tier string) ([]wave.Member, error) {
 	deps, err := r.listTierDeployments(ctx, gh, owner, repo, formatDeploymentTask(deploymentName), deploymentName, tier)
 	if err != nil {
 		return nil, err
@@ -400,7 +400,7 @@ func (r *GitHubEnvironmentReconciler) readMembers(ctx context.Context, gh *githu
 //
 // Call budget: per earlier tier examined, the list calls of every alias plus the
 // status fetches of membersOf.
-func (r *GitHubEnvironmentReconciler) findUpstream(ctx context.Context, gh *github.Client, owner, repo, deploymentName, self string) (string, []wave.Member, error) {
+func (r *GitHubEnvironmentReconciler) findUpstream(ctx context.Context, gh deploymentsAPI, owner, repo, deploymentName, self string) (string, []wave.Member, error) {
 	task := formatDeploymentTask(deploymentName)
 	for _, tier := range wave.EarlierTiers(self) {
 		deps, err := r.listTierDeployments(ctx, gh, owner, repo, task, deploymentName, tier)
@@ -504,7 +504,7 @@ func anyRegistered(members []wave.Member, env string) bool {
 
 // reconcileWave decides Self's role and gate from GitHub state, publishes
 // status.wave and the conditions, and only then updates the RolloutGate.
-func (r *GitHubEnvironmentReconciler) reconcileWave(ctx context.Context, gh *github.Client, env *kuberikv1alpha1.Environment, rollout *kuberikrolloutv1alpha1.Rollout) error {
+func (r *GitHubEnvironmentReconciler) reconcileWave(ctx context.Context, gh deploymentsAPI, env *kuberikv1alpha1.Environment, rollout *kuberikrolloutv1alpha1.Rollout) error {
 	owner, repo, err := parseProject(env.Spec.Backend.Project)
 	if err != nil {
 		return err
@@ -693,7 +693,7 @@ func (r *GitHubEnvironmentReconciler) recordedIdentity(env *kuberikv1alpha1.Envi
 // (name, environment, site). Idempotent: nothing is posted when the marker is
 // already newest or the site never deployed. The marker is always posted with
 // auto_inactive=false, whatever the Environment's site is now.
-func (r *GitHubEnvironmentReconciler) deregisterSite(ctx context.Context, gh *github.Client, env *kuberikv1alpha1.Environment, id regIdentity) error {
+func (r *GitHubEnvironmentReconciler) deregisterSite(ctx context.Context, gh deploymentsAPI, env *kuberikv1alpha1.Environment, id regIdentity) error {
 	owner, repo, err := parseProject(env.Spec.Backend.Project)
 	if err != nil {
 		return err
@@ -749,7 +749,7 @@ func (r *GitHubEnvironmentReconciler) deregisterSite(ctx context.Context, gh *gi
 		return nil
 	}
 	reconcileCacheFrom(ctx).invalidate(newest.GetID())
-	_, _, err = gh.Repositories.CreateDeploymentStatus(ctx, owner, repo, newest.GetID(), &github.DeploymentStatusRequest{
+	_, _, err = gh.CreateDeploymentStatus(ctx, owner, repo, newest.GetID(), &github.DeploymentStatusRequest{
 		State:        github.String(stateInactive),
 		Description:  github.String(fmt.Sprintf(deregistrationMarker, id.site)),
 		Environment:  &formattedEnv,
@@ -800,11 +800,11 @@ func (r *GitHubEnvironmentReconciler) reconcileDelete(ctx context.Context, env *
 		id = rec // what was actually written to GitHub
 	}
 	site := id.site
-	if env.Spec.Backend.Type != backendTypeGitHub || isDuplicateSite(env) {
-		// A DuplicateSite Environment posted nothing to GitHub: nothing to undo.
+	if !supportedBackend(env.Spec.Backend.Type) || isDuplicateSite(env) {
+		// A DuplicateSite Environment posted nothing to the backend: nothing to undo.
 		return ctrl.Result{}, r.removeFinalizer(ctx, env)
 	}
-	gh, err := r.getGitHubClient(ctx, env)
+	gh, err := r.getBackend(ctx, env)
 	if err != nil {
 		if apierrors.IsNotFound(err) {
 			terminating, nsErr := r.namespaceTerminating(ctx, env.Namespace)
@@ -814,7 +814,7 @@ func (r *GitHubEnvironmentReconciler) reconcileDelete(ctx context.Context, env *
 			if !terminating {
 				return ctrl.Result{}, err
 			}
-			msg := "namespace is terminating and the GitHub token Secret is gone; giving up deregistration of site " + site
+			msg := "namespace is terminating and the backend credentials (Secret or ServiceAccount) are gone; giving up deregistration of site " + site
 			lg.Info(msg)
 			r.event(env, corev1.EventTypeWarning, "DeregisterSkipped", msg)
 			return ctrl.Result{}, r.removeFinalizer(ctx, env)
@@ -857,7 +857,7 @@ func (r *GitHubEnvironmentReconciler) namespaceTerminating(ctx context.Context, 
 // write: when the recorded (name, environment, site) differs from the current
 // one, deregister the OLD identity first, then persist the new one in
 // status.wave. The identity is persisted only when it is new.
-func (r *GitHubEnvironmentReconciler) reconcileSiteChange(ctx context.Context, gh *github.Client, env *kuberikv1alpha1.Environment) error {
+func (r *GitHubEnvironmentReconciler) reconcileSiteChange(ctx context.Context, gh deploymentsAPI, env *kuberikv1alpha1.Environment) error {
 	cur := r.currentIdentity(env)
 	old, hadOld := r.recordedIdentity(env)
 	if hadOld && old != cur {

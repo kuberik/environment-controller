@@ -15,6 +15,7 @@ rules:
   - ""
   resources:
   - namespaces
+  - serviceaccounts
   verbs:
   - get
 - apiGroups:
@@ -26,6 +27,12 @@ rules:
   - get
   - list
   - watch
+- apiGroups:
+  - ""
+  resources:
+  - serviceaccounts/token
+  verbs:
+  - create
 - apiGroups:
   - environments.kuberik.com
   resources:

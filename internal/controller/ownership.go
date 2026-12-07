@@ -118,7 +118,7 @@ type siteOwnerGroup struct {
 // Call budget: the list calls of every alias of the tier plus one status fetch
 // per owner (the newest deployment of each), shared with the rest of the
 // reconcile through the caches.
-func (r *GitHubEnvironmentReconciler) activeSiteOwners(ctx context.Context, gh *github.Client, owner, repo, deploymentName, tier, site string) ([]*siteOwnerGroup, error) {
+func (r *GitHubEnvironmentReconciler) activeSiteOwners(ctx context.Context, gh deploymentsAPI, owner, repo, deploymentName, tier, site string) ([]*siteOwnerGroup, error) {
 	deps, err := r.listTierDeployments(ctx, gh, owner, repo, formatDeploymentTask(deploymentName), deploymentName, canonicalEnv(tier))
 	if err != nil {
 		return nil, err
@@ -155,7 +155,7 @@ func (r *GitHubEnvironmentReconciler) activeSiteOwners(ctx context.Context, gh *
 
 // findSiteConflict returns the active owner that keeps self from owning
 // (deploymentName, tier, site), or nil when self may register.
-func (r *GitHubEnvironmentReconciler) findSiteConflict(ctx context.Context, gh *github.Client, owner, repo, deploymentName, tier, site string, self deploymentOwner) (*deploymentOwner, error) {
+func (r *GitHubEnvironmentReconciler) findSiteConflict(ctx context.Context, gh deploymentsAPI, owner, repo, deploymentName, tier, site string, self deploymentOwner) (*deploymentOwner, error) {
 	active, err := r.activeSiteOwners(ctx, gh, owner, repo, deploymentName, tier, site)
 	if err != nil {
 		return nil, err
@@ -182,7 +182,7 @@ func (r *GitHubEnvironmentReconciler) findSiteConflict(ctx context.Context, gh *
 // takeOverSite deregisters every active owner of the site other than self by
 // posting a marker on its newest deployment (SiteTakeOverAnnotation). The old
 // owner, if still alive, then finds itself deregistered and self active.
-func (r *GitHubEnvironmentReconciler) takeOverSite(ctx context.Context, gh *github.Client, env *kuberikv1alpha1.Environment, self deploymentOwner) error {
+func (r *GitHubEnvironmentReconciler) takeOverSite(ctx context.Context, gh deploymentsAPI, env *kuberikv1alpha1.Environment, self deploymentOwner) error {
 	owner, repo, err := parseProject(env.Spec.Backend.Project)
 	if err != nil {
 		return err
@@ -197,7 +197,7 @@ func (r *GitHubEnvironmentReconciler) takeOverSite(ctx context.Context, gh *gith
 			continue
 		}
 		reconcileCacheFrom(ctx).invalidate(g.newest)
-		_, _, err := gh.Repositories.CreateDeploymentStatus(ctx, owner, repo, g.newest, &github.DeploymentStatusRequest{
+		_, _, err := gh.CreateDeploymentStatus(ctx, owner, repo, g.newest, &github.DeploymentStatusRequest{
 			State:        github.String(stateInactive),
 			Description:  github.String(fmt.Sprintf(takeOverMarker, id.site, self.Cluster, self.Namespace, self.Name)),
 			Environment:  github.String(g.newestEnvironment),

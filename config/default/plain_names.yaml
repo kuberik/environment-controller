@@ -1,0 +1,26 @@
+# The Deployment and its metrics Service carry the names the kuberik Helm chart
+# gives them: <controller> and <controller>-metrics. Listed under transformers,
+# so they apply after namePrefix.
+apiVersion: builtin
+kind: PatchTransformer
+metadata:
+  name: plain-deployment-name
+target:
+  kind: Deployment
+  name: environment-controller-manager
+patch: |-
+  - op: replace
+    path: /metadata/name
+    value: environment-controller
+---
+apiVersion: builtin
+kind: PatchTransformer
+metadata:
+  name: plain-metrics-service-name
+target:
+  kind: Service
+  name: environment-controller-manager-metrics-service
+patch: |-
+  - op: replace
+    path: /metadata/name
+    value: environment-controller-metrics

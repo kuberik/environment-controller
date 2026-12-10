@@ -27,6 +27,7 @@ import (
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
+	awshttp "github.com/aws/aws-sdk-go-v2/aws/transport/http"
 	awsconfig "github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/credentials"
 	"github.com/aws/aws-sdk-go-v2/credentials/stscreds"
@@ -75,6 +76,11 @@ const (
 	defaultS3Prefix = "environments"
 	// s3TokenExpiration is the lifetime of requested ServiceAccount tokens.
 	s3TokenExpiration = time.Hour
+	// s3RequestTimeout bounds one S3 request, so an endpoint that accepts
+	// connections but never answers cannot hold a reconcile worker forever.
+	s3RequestTimeout = 30 * time.Second
+	// sqsRequestTimeout bounds one SQS request; it exceeds the 20s long poll.
+	sqsRequestTimeout = 40 * time.Second
 	// tokenRequestTimeout bounds one TokenRequest call.
 	tokenRequestTimeout = 30 * time.Second
 )
@@ -192,6 +198,7 @@ func (b *S3Backend) store(key string, cfg aws.Config, l s3Location) *s3store.Sto
 		api = b.NewObjectAPI(cfg, l.endpoint)
 	} else {
 		api = awss3.NewFromConfig(cfg, func(o *awss3.Options) {
+			o.HTTPClient = awshttp.NewBuildableClient().WithTimeout(s3RequestTimeout)
 			if l.endpoint != "" {
 				o.BaseEndpoint = aws.String(l.endpoint)
 				o.UsePathStyle = true
@@ -250,7 +257,9 @@ func (b *S3Backend) ensureWatcher(queueURL, store, credentials string, cfg aws.C
 	if b.NewQueueAPI != nil {
 		api = b.NewQueueAPI(cfg)
 	} else {
-		api = sqs.NewFromConfig(cfg)
+		api = sqs.NewFromConfig(cfg, func(o *sqs.Options) {
+			o.HTTPClient = awshttp.NewBuildableClient().WithTimeout(sqsRequestTimeout)
+		})
 	}
 	w := &s3store.Watcher{API: api, QueueURL: queueURL, Handle: b.handle}
 	go func() { _ = w.Start(ctx) }()

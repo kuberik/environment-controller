@@ -265,6 +265,22 @@ func (s *Store) listedETag(key string) string {
 	return ""
 }
 
+// Invalidate drops the listings that hold an object another writer changed,
+// so the next read lists again instead of reusing a listing younger than
+// ListTTL. bucket "" matches any bucket.
+func (s *Store) Invalidate(bucket, key string) {
+	if bucket != "" && bucket != s.bucket {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for prefix := range s.listings {
+		if strings.HasPrefix(key, prefix) {
+			delete(s.listings, prefix)
+		}
+	}
+}
+
 // taskListing lists a task prefix, or reuses a listing younger than ListTTL.
 func (s *Store) taskListing(ctx context.Context, prefix string) ([]listedObject, error) {
 	s.mu.Lock()

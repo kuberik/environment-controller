@@ -199,3 +199,40 @@ func ids(ds []*github.Deployment) []int64 {
 	}
 	return out
 }
+
+func TestInvalidateDropsStaleListing(t *testing.T) {
+	ctx := context.Background()
+	s, m := newTestStore(t)
+	other := NewStore(m, "bucket", "environments")
+	s.ListTTL = time.Hour
+	d := create(t, s, "deploy:x", "x/dev", "r", nil)
+	statuses := func() int {
+		deps, _, err := s.ListDeployments(ctx, "team", "app", &github.DeploymentsListOptions{Task: "deploy:x"})
+		if err != nil || len(deps) != 1 {
+			t.Fatalf("list: %v %d", err, len(deps))
+		}
+		st, _, err := s.ListDeploymentStatuses(ctx, "team", "app", deps[0].GetID(), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return len(st)
+	}
+	if n := statuses(); n != 0 {
+		t.Fatalf("statuses: %d", n)
+	}
+	if _, _, err := other.CreateDeploymentStatus(ctx, "team", "app", d.GetID(), &github.DeploymentStatusRequest{State: github.String("success")}); err != nil {
+		t.Fatal(err)
+	}
+	if n := statuses(); n != 0 {
+		t.Fatalf("within ListTTL the cached listing is reused, got %d statuses", n)
+	}
+	key := s.objectKey("team", "app", "deploy:x", "x/dev", d.GetID())
+	s.Invalidate("another-bucket", key)
+	if n := statuses(); n != 0 {
+		t.Fatalf("another bucket's event must not invalidate, got %d statuses", n)
+	}
+	s.Invalidate("bucket", key)
+	if n := statuses(); n != 1 {
+		t.Fatalf("after an event the change is read, got %d statuses", n)
+	}
+}

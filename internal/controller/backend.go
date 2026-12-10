@@ -265,6 +265,21 @@ func (b *S3Backend) ensureWatcher(queueURL, store, credentials string, cfg aws.C
 	go func() { _ = w.Start(ctx) }()
 }
 
+// invalidate drops cached listings of changed objects in every store.
+func (b *S3Backend) invalidate(objects []s3store.ObjectRef) {
+	b.mu.Lock()
+	stores := make([]*s3store.Store, 0, len(b.stores))
+	for _, s := range b.stores {
+		stores = append(stores, s)
+	}
+	b.mu.Unlock()
+	for _, s := range stores {
+		for _, o := range objects {
+			s.Invalidate(o.Bucket, o.Key)
+		}
+	}
+}
+
 // getBackend returns the deployment store of an Environment's backend.
 func (r *GitHubEnvironmentReconciler) getBackend(ctx context.Context, env *kuberikv1alpha1.Environment) (deploymentsAPI, error) {
 	switch env.Spec.Backend.Type {
@@ -539,6 +554,9 @@ func (r *GitHubEnvironmentReconciler) s3EventsHandler(events chan<- event.Generi
 		if len(objects) == 0 {
 			return
 		}
+		// The reconciles below must read these changes, not a listing cached
+		// within ListTTL before the change.
+		r.s3Backend().invalidate(objects)
 		envs := &kuberikv1alpha1.EnvironmentList{}
 		if err := r.List(ctx, envs); err != nil {
 			log.FromContext(ctx).Error(err, "Failed to list Environments for S3 change events")

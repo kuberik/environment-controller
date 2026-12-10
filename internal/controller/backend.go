@@ -231,14 +231,14 @@ func queueEndpoint(queueURL string) *string {
 // with the credentials of the first store that names the queue. When that
 // store's credentials change (rotated keys, another role), the watcher is
 // restarted with the new ones.
-func (b *S3Backend) ensureWatcher(queueURL, store, credentials string, cfg aws.Config) {
+func (b *S3Backend) ensureWatcher(queueURL, store, credsKey string, cfg aws.Config) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if b.ctx == nil || b.handle == nil {
 		return
 	}
 	if w, ok := b.watchers[queueURL]; ok {
-		if w.store != store || w.credentials == credentials {
+		if w.store != store || w.credentials == credsKey {
 			return
 		}
 		w.cancel()
@@ -247,7 +247,7 @@ func (b *S3Backend) ensureWatcher(queueURL, store, credentials string, cfg aws.C
 		b.watchers = map[string]*queueWatcher{}
 	}
 	ctx, cancel := context.WithCancel(b.ctx)
-	b.watchers[queueURL] = &queueWatcher{store: store, credentials: credentials, cancel: cancel}
+	b.watchers[queueURL] = &queueWatcher{store: store, credentials: credsKey, cancel: cancel}
 	cfg = cfg.Copy()
 	if m := queueRegion.FindStringSubmatch(queueURL); m != nil {
 		cfg.Region = m[1]

@@ -338,6 +338,7 @@ func (r *GitHubEnvironmentReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	s3 := r.s3Backend()
 	events := make(chan event.GenericEvent, 1024)
 	s3.handle = r.s3EventsHandler(events)
+	s3.wanted = r.wantedQueues
 	b = b.WatchesRawSource(source.Channel(events, &handler.EnqueueRequestForObject{}))
 	if err := mgr.Add(s3); err != nil {
 		return err

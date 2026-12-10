@@ -5,7 +5,9 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/sqs"
@@ -33,6 +35,21 @@ type blockingQueue struct{}
 func (blockingQueue) ReceiveMessage(ctx context.Context, _ *sqs.ReceiveMessageInput, _ ...func(*sqs.Options)) (*sqs.ReceiveMessageOutput, error) {
 	<-ctx.Done()
 	return nil, ctx.Err()
+}
+
+// stoppingQueue never delivers and counts the watchers polling it and the
+// ones that stopped.
+type stoppingQueue struct{ polling, stopped *atomic.Int32 }
+
+func (q stoppingQueue) ReceiveMessage(ctx context.Context, _ *sqs.ReceiveMessageInput, _ ...func(*sqs.Options)) (*sqs.ReceiveMessageOutput, error) {
+	q.polling.Add(1)
+	<-ctx.Done()
+	q.stopped.Add(1)
+	return nil, ctx.Err()
+}
+
+func (stoppingQueue) DeleteMessageBatch(context.Context, *sqs.DeleteMessageBatchInput, ...func(*sqs.Options)) (*sqs.DeleteMessageBatchOutput, error) {
+	return &sqs.DeleteMessageBatchOutput{}, nil
 }
 
 func (blockingQueue) DeleteMessageBatch(context.Context, *sqs.DeleteMessageBatchInput, ...func(*sqs.Options)) (*sqs.DeleteMessageBatchOutput, error) {
@@ -315,6 +332,63 @@ var _ = Describe("S3 backend", func() {
 		}).Should(Equal(int32(1)))
 		_, _ = recA.getBackend(ctx, env)
 		Consistently(started.Load).Should(Equal(int32(1)))
+	})
+
+	It("restarts a watcher on new credentials and stops it once no store names the queue", func() {
+		const q = "http://localstack:4566/000000000000/events"
+		var started, polling, stopped atomic.Int32
+		wanted := map[string]map[string]bool{q: {"ns/a": true, "ns/b": true}}
+		var mu sync.Mutex
+		b := &S3Backend{
+			PruneInterval: 50 * time.Millisecond,
+			NewQueueAPI: func(cfg aws.Config) s3store.QueueAPI {
+				Expect(aws.ToString(cfg.BaseEndpoint)).To(Equal("http://localstack:4566"))
+				started.Add(1)
+				return stoppingQueue{polling: &polling, stopped: &stopped}
+			},
+			handle: func(context.Context, []s3store.ObjectRef) {},
+			wanted: func(context.Context) (map[string]map[string]bool, error) {
+				mu.Lock()
+				defer mu.Unlock()
+				return wanted, nil
+			},
+		}
+		runCtx, cancel := context.WithCancel(ctx)
+		DeferCleanup(cancel)
+		go func() { _ = b.Start(runCtx) }()
+		Eventually(func() int32 {
+			b.ensureWatcher(q, "ns/a", "keys-v1", aws.Config{})
+			return started.Load()
+		}).Should(Equal(int32(1)))
+
+		b.ensureWatcher(q, "ns/a", "keys-v1", aws.Config{})
+		b.ensureWatcher(q, "ns/b", "other-keys", aws.Config{})
+		Expect(started.Load()).To(Equal(int32(1)), "same credentials, or another store naming the queue")
+		Eventually(polling.Load).Should(Equal(int32(1)))
+
+		b.ensureWatcher(q, "ns/a", "keys-v2", aws.Config{})
+		Expect(started.Load()).To(Equal(int32(2)), "rotated credentials restart the watcher")
+		Eventually(stopped.Load).Should(Equal(int32(1)))
+		Eventually(polling.Load).Should(Equal(int32(2)))
+
+		mu.Lock()
+		wanted = map[string]map[string]bool{q: {"ns/b": true}}
+		mu.Unlock()
+		Eventually(stopped.Load).Should(Equal(int32(2)), "store a no longer names the queue")
+		b.ensureWatcher(q, "ns/b", "other-keys", aws.Config{})
+		Expect(started.Load()).To(Equal(int32(3)), "store b takes the queue over")
+		Eventually(polling.Load).Should(Equal(int32(3)))
+
+		mu.Lock()
+		wanted = map[string]map[string]bool{}
+		mu.Unlock()
+		Eventually(stopped.Load).Should(Equal(int32(3)), "no store names the queue")
+	})
+
+	It("sends SQS requests to the host of a queue outside AWS", func() {
+		Expect(queueEndpoint("https://sqs.eu-central-1.amazonaws.com/123456789012/q")).To(BeNil())
+		Expect(queueEndpoint("https://sqs.cn-north-1.amazonaws.com.cn/123456789012/q")).To(BeNil())
+		Expect(queueEndpoint("http://localstack:4566/000000000000/q")).To(Equal(aws.String("http://localstack:4566")))
 	})
 
 	It("names STS sessions within limits", func() {

@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/url"
 	"regexp"
 	"strings"
 	"sync"
@@ -98,12 +99,26 @@ type S3Backend struct {
 	// NewQueueAPI builds the SQS client for a configuration. Nil means sqs.NewFromConfig.
 	NewQueueAPI func(aws.Config) s3store.QueueAPI
 
+	// PruneInterval is how often watchers of queues no store names any more
+	// are stopped (default 30s).
+	PruneInterval time.Duration
+
 	mu       sync.Mutex
 	stores   map[string]*s3store.Store
-	configs  map[string]aws.Config // credentials per namespace/ServiceAccount/role/region
-	watchers map[string]bool       // queue URL -> watcher running
-	ctx      context.Context       // set while started
+	configs  map[string]aws.Config    // credentials per namespace/ServiceAccount/role/region
+	watchers map[string]*queueWatcher // queue URL -> running watcher
+	ctx      context.Context          // set while started
 	handle   func(context.Context, []s3store.ObjectRef)
+	// wanted returns, per queue URL, the stores ("namespace/name") that name
+	// it and are used by an s3 Environment.
+	wanted func(context.Context) (map[string]map[string]bool, error)
+}
+
+// queueWatcher is a running watcher, started for store with the credentials
+// identified by credentials.
+type queueWatcher struct {
+	store, credentials string
+	cancel             context.CancelFunc
 }
 
 // NeedLeaderElection implements manager.LeaderElectionRunnable: queue messages
@@ -115,12 +130,45 @@ func (b *S3Backend) Start(ctx context.Context) error {
 	b.mu.Lock()
 	b.ctx = ctx
 	b.mu.Unlock()
-	<-ctx.Done()
+	interval := b.PruneInterval
+	if interval <= 0 {
+		interval = 30 * time.Second
+	}
+	t := time.NewTicker(interval)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			b.mu.Lock()
+			b.ctx = nil
+			b.watchers = nil
+			b.mu.Unlock()
+			return nil
+		case <-t.C:
+			b.prune(ctx)
+		}
+	}
+}
+
+// prune stops the watchers of queues that no store names any more, and of
+// queues whose store no longer names them (another store may take over).
+func (b *S3Backend) prune(ctx context.Context) {
+	if b.wanted == nil {
+		return
+	}
+	wanted, err := b.wanted(ctx)
+	if err != nil {
+		log.FromContext(ctx).Error(err, "Failed to list the events queues of EnvironmentStores")
+		return
+	}
 	b.mu.Lock()
-	b.ctx = nil
-	b.watchers = nil
-	b.mu.Unlock()
-	return nil
+	defer b.mu.Unlock()
+	for queueURL, w := range b.watchers {
+		if !wanted[queueURL][w.store] {
+			w.cancel()
+			delete(b.watchers, queueURL)
+		}
+	}
 }
 
 func (b *S3Backend) awsConfig(ctx context.Context, region string) (aws.Config, error) {
@@ -157,22 +205,47 @@ func (b *S3Backend) store(key string, cfg aws.Config, l s3Location) *s3store.Sto
 
 var queueRegion = regexp.MustCompile(`^https://sqs[.-]([a-z0-9-]+)\.amazonaws\.com/`)
 
+// queueEndpoint returns the SQS endpoint of a queue URL outside AWS (such as
+// LocalStack's), nil for AWS queues: the SDK resolves those from the region
+// and never sends requests to the queue URL's host.
+func queueEndpoint(queueURL string) *string {
+	u, err := url.Parse(queueURL)
+	if err != nil || u.Host == "" {
+		return nil
+	}
+	h := u.Hostname()
+	if h == "amazonaws.com" || strings.HasSuffix(h, ".amazonaws.com") || strings.HasSuffix(h, ".amazonaws.com.cn") {
+		return nil
+	}
+	return aws.String(u.Scheme + "://" + u.Host)
+}
+
 // ensureWatcher starts one watcher per queue URL while the backend is started,
-// with the credentials of the first Environment that names the queue.
-func (b *S3Backend) ensureWatcher(queueURL string, cfg aws.Config) {
+// with the credentials of the first store that names the queue. When that
+// store's credentials change (rotated keys, another role), the watcher is
+// restarted with the new ones.
+func (b *S3Backend) ensureWatcher(queueURL, store, credentials string, cfg aws.Config) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if b.ctx == nil || b.handle == nil || b.watchers[queueURL] {
+	if b.ctx == nil || b.handle == nil {
 		return
 	}
-	if b.watchers == nil {
-		b.watchers = map[string]bool{}
+	if w, ok := b.watchers[queueURL]; ok {
+		if w.store != store || w.credentials == credentials {
+			return
+		}
+		w.cancel()
 	}
-	b.watchers[queueURL] = true
+	if b.watchers == nil {
+		b.watchers = map[string]*queueWatcher{}
+	}
+	ctx, cancel := context.WithCancel(b.ctx)
+	b.watchers[queueURL] = &queueWatcher{store: store, credentials: credentials, cancel: cancel}
 	cfg = cfg.Copy()
 	if m := queueRegion.FindStringSubmatch(queueURL); m != nil {
 		cfg.Region = m[1]
 	}
+	cfg.BaseEndpoint = queueEndpoint(queueURL)
 	var api s3store.QueueAPI
 	if b.NewQueueAPI != nil {
 		api = b.NewQueueAPI(cfg)
@@ -180,7 +253,7 @@ func (b *S3Backend) ensureWatcher(queueURL string, cfg aws.Config) {
 		api = sqs.NewFromConfig(cfg)
 	}
 	w := &s3store.Watcher{API: api, QueueURL: queueURL, Handle: b.handle}
-	go func(ctx context.Context) { _ = w.Start(ctx) }(b.ctx)
+	go func() { _ = w.Start(ctx) }()
 }
 
 // getBackend returns the deployment store of an Environment's backend.
@@ -282,7 +355,7 @@ func (r *GitHubEnvironmentReconciler) getS3Store(ctx context.Context, env *kuber
 		return nil, err
 	}
 	if l.eventsQueueURL != "" {
-		b.ensureWatcher(l.eventsQueueURL, cfg)
+		b.ensureWatcher(l.eventsQueueURL, env.Namespace+"/"+env.Spec.Backend.StoreRef.Name, key, cfg)
 	}
 	return b.store(strings.Join([]string{key, l.endpoint, l.bucket, l.prefix}, "|"), cfg, l), nil
 }
@@ -414,6 +487,39 @@ func (t *serviceAccountToken) GetIdentityToken() ([]byte, error) {
 		return nil, fmt.Errorf("failed to request a token for ServiceAccount %s/%s: %w", t.namespace, t.name, err)
 	}
 	return []byte(tr.Status.Token), nil
+}
+
+// wantedQueues returns, per events queue URL, the EnvironmentStores
+// ("namespace/name") that name it and are used by at least one s3 Environment.
+func (r *GitHubEnvironmentReconciler) wantedQueues(ctx context.Context) (map[string]map[string]bool, error) {
+	envs := &kuberikv1alpha1.EnvironmentList{}
+	if err := r.List(ctx, envs); err != nil {
+		return nil, err
+	}
+	used := map[types.NamespacedName]bool{}
+	for i := range envs.Items {
+		e := &envs.Items[i]
+		if e.Spec.Backend.Type == backendTypeS3 && e.Spec.Backend.StoreRef != nil {
+			used[types.NamespacedName{Namespace: e.Namespace, Name: e.Spec.Backend.StoreRef.Name}] = true
+		}
+	}
+	stores := &kuberikv1alpha1.EnvironmentStoreList{}
+	if err := r.List(ctx, stores); err != nil {
+		return nil, err
+	}
+	wanted := map[string]map[string]bool{}
+	for i := range stores.Items {
+		s := &stores.Items[i]
+		q := s.Spec.S3.EventsQueueURL
+		if q == "" || !used[client.ObjectKeyFromObject(s)] {
+			continue
+		}
+		if wanted[q] == nil {
+			wanted[q] = map[string]bool{}
+		}
+		wanted[q][s.Namespace+"/"+s.Name] = true
+	}
+	return wanted, nil
 }
 
 // s3EventsHandler returns the Handle function of the queue watchers: it maps

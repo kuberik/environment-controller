@@ -10,6 +10,7 @@ kind: ClusterRole
 metadata:
   labels:
     app.kubernetes.io/name: environment-controller
+    rbac.authorization.k8s.io/aggregate-to-view: "true"
     app.kubernetes.io/managed-by: kustomize
   name: environment-viewer-role
 rules:

@@ -69,7 +69,7 @@ spec:
   - `type`: Backend type, `github` or `s3` (see [S3 backend](#s3-backend))
   - `project`: Project identifier, "owner/repo" (for GitHub the repository; for S3 the key prefix inside the bucket)
   - `secret`: Name of the secret containing backend token (github only; default: "github-token")
-  - `s3`: bucket, region, optional prefix, ServiceAccount and events queue of the s3 backend (s3 only, see [S3 backend](#s3-backend))
+  - `storeRef`: Name of the EnvironmentStore, in the Environment's namespace, that holds the bucket, credentials and events queue (s3 only, required; see [S3 backend](#s3-backend))
 
 ### Optional Fields
 

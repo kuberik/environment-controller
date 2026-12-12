@@ -881,7 +881,7 @@ var _ = Describe("Sites and waves", func() {
 				Spec:       kuberikv1alpha1.EnvironmentSpec{Backend: kuberikv1alpha1.BackendConfig{Type: "github", Project: "o/r", Secret: "github-token"}},
 			})
 			Expect(err).NotTo(HaveOccurred())
-			conflict, err := rec.findSiteConflict(ctx, gh, "o", "r", ensureKuberikPrefix(wApp), "prod", euSite, deploymentOwner{Cluster: "cluster-other", Namespace: "team", Name: "eu-owner"})
+			conflict, err := rec.findSiteConflict(ctx, gh.Repositories, "o", "r", ensureKuberikPrefix(wApp), "prod", euSite, deploymentOwner{Cluster: "cluster-other", Namespace: "team", Name: "eu-owner"})
 			Expect(err).NotTo(HaveOccurred())
 			Expect(conflict).To(BeNil())
 		})

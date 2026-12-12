@@ -33,6 +33,7 @@ import (
 	"github.com/google/go-github/v62/github"
 	corev1 "k8s.io/api/core/v1"
 	networkingv1 "k8s.io/api/networking/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -183,6 +184,19 @@ func (r *GitHubEnvironmentReconciler) Reconcile(ctx context.Context, req ctrl.Re
 	if !deployment.DeletionTimestamp.IsZero() {
 		return r.reconcileDelete(ctx, deployment)
 	}
+
+	res, err := r.reconcileEnvironment(ctx, deployment)
+	// Surface GitHub credential problems on the Environment: Ready=False on a
+	// token failure, cleared after a clean reconcile. Other errors leave it as is.
+	if condErr := r.reportGitHubAuth(ctx, deployment, err); condErr != nil && err == nil {
+		return ctrl.Result{}, condErr
+	}
+	return res, err
+}
+
+// reconcileEnvironment is the reconcile of a live (not deleting) Environment.
+func (r *GitHubEnvironmentReconciler) reconcileEnvironment(ctx context.Context, deployment *kuberikv1alpha1.Environment) (ctrl.Result, error) {
+	logger := log.FromContext(ctx)
 
 	// One status fetch per GitHub deployment per reconcile (see readMembers).
 	ctx = withReconcileCache(ctx)
@@ -456,12 +470,18 @@ func (r *GitHubEnvironmentReconciler) getGitHubClient(ctx context.Context, deplo
 		Namespace: deployment.Namespace,
 	}, secret)
 	if err != nil {
+		if apierrors.IsNotFound(err) {
+			return nil, &githubAuthError{Reason: ReasonGitHubTokenMissing,
+				Message: fmt.Sprintf("Secret %s/%s not found", deployment.Namespace, secretName), err: err}
+		}
 		return nil, fmt.Errorf("failed to get GitHub token secret %s: %w", secretName, err)
 	}
 
 	token, exists := secret.Data["token"]
 	if !exists {
-		return nil, fmt.Errorf("token key not found in secret %s", secretName)
+		return nil, &githubAuthError{Reason: ReasonGitHubTokenMissing,
+			Message: fmt.Sprintf("Secret %s/%s has no \"token\" key", deployment.Namespace, secretName),
+			err:     fmt.Errorf("token key not found in secret %s", secretName)}
 	}
 
 	// Create HTTP client with ghcache transport

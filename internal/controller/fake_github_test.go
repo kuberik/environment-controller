@@ -25,6 +25,9 @@ type fakeGitHub struct {
 	nextID int64
 	deps   []*fakeDep // creation order
 	calls  []string   // "METHOD path"
+	// authFail, when non-zero, answers every request with this status and a
+	// {"message":"Bad credentials"} body (a revoked or invalid token).
+	authFail int
 }
 
 type fakeDep struct {
@@ -50,6 +53,12 @@ func newFakeGitHub() *fakeGitHub {
 	f := &fakeGitHub{nextID: 1000}
 	f.srv = httptest.NewServer(http.HandlerFunc(f.handle))
 	return f
+}
+
+func (f *fakeGitHub) setAuthFail(code int) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.authFail = code
 }
 
 func (f *fakeGitHub) Close()      { f.srv.Close() }
@@ -196,6 +205,12 @@ func (f *fakeGitHub) handle(w http.ResponseWriter, r *http.Request) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.calls = append(f.calls, r.Method+" "+r.URL.Path)
+	if f.authFail != 0 {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(f.authFail)
+		_, _ = w.Write([]byte(`{"message":"Bad credentials"}`))
+		return
+	}
 
 	// /repos/{owner}/{repo}/deployments[/{id}[/statuses]]
 	parts := strings.Split(strings.Trim(r.URL.Path, "/"), "/")

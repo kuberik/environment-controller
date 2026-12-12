@@ -164,7 +164,8 @@ type EnvironmentSpec struct {
 type BackendConfig struct {
     Type             string   `json:"type"`
     Project          string   `json:"project"`
-    Secret           string   `json:"secret,omitempty"`
+    Secret           string   `json:"secret,omitempty"`         // github only
+    StoreRef         *corev1.LocalObjectReference `json:"storeRef,omitempty"` // s3: EnvironmentStore
 }
 
 // Deprecated, accepted and ignored.
@@ -184,6 +185,10 @@ type EnvironmentStatus struct {
     EnvironmentInfos  []EnvironmentInfo         `json:"environmentInfos,omitempty"`
 }
 ```
+
+## S3 Backend
+
+`backend.type: s3` (`internal/backend/s3`): `Store` implements the five GitHub Deployments calls of `deploymentsAPI` (`internal/controller/backend.go`) on an S3 bucket, so all reconciler logic is shared. Configuration lives in a namespaced `EnvironmentStore` (`spec.s3`: bucket, region, endpoint, prefix, eventsQueueURL, and exactly one of secretRef or serviceAccountName, both resolved in the store's namespace, like a Flux Bucket); Environments use `spec.backend.storeRef` (same namespace). The controller has no S3 flags, and there is deliberately no cluster-scoped store. Credentials come from the ServiceAccount (TokenRequest + AssumeRoleWithWebIdentity) or static keys in the Secret. Store changes requeue the Environments that refer to it. `S3Backend` (leader-only Runnable) runs one `Watcher` per queue URL, turning SQS S3 events into reconciles. AWS example: `examples/pulumi-s3-backend`.
 
 ## Adding New Backends
 

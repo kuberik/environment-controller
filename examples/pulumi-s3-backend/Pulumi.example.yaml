@@ -1,0 +1,21 @@
+# Copy to Pulumi.<stack>.yaml and adjust.
+config:
+  aws:region: us-east-1
+  kuberik-environments:bucketName: acme-kuberik-environments
+  # Every cluster running an environment-controller with the s3 backend. Each
+  # gets its own SQS queue of bucket change events.
+  kuberik-environments:clusters:
+    dev:
+      oidcProviderArn: arn:aws:iam::123456789012:oidc-provider/oidc.eks.us-east-1.amazonaws.com/id/AAAA
+    prod:
+      oidcProviderArn: arn:aws:iam::123456789012:oidc-provider/oidc.eks.us-east-1.amazonaws.com/id/BBBB
+  # One IAM role per namespace that holds Environments. The role trusts the
+  # namespace's ServiceAccount in every cluster above and may only touch the
+  # listed projects (spec.backend.project), optionally only some deployment
+  # names (spec.name) in them.
+  kuberik-environments:namespaces:
+    payments:
+      projects: [acme/payments]
+    storefront:
+      projects: [acme/storefront]
+      deployments: [web, worker]

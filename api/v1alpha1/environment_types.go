@@ -50,20 +50,30 @@ type EnvironmentRelationship struct {
 	Type RelationshipType `json:"type"`
 }
 
-// BackendConfig contains backend-specific configuration
+// BackendConfig contains backend-specific configuration.
+// +kubebuilder:validation:XValidation:rule="self.type != 's3' || has(self.storeRef)",message="the s3 backend requires storeRef"
 type BackendConfig struct {
-	// Type specifies the backend to use (e.g., "github")
+	// Type specifies the backend to use: "github" (GitHub Deployments API) or
+	// "s3" (an S3 bucket shared by all clusters, see storeRef).
 	// +required
-	// +kubebuilder:validation:Enum=github
+	// +kubebuilder:validation:Enum=github;s3
 	Type string `json:"type"`
 
-	// Project is the project identifier (backend-specific format, e.g., "owner/repo" for GitHub)
+	// Project is the project identifier, "<owner>/<repo>". For github it is the
+	// repository. For s3 it is the key prefix "<owner>/<repo>/" inside the
+	// bucket; IAM policies scope access by it.
 	// +required
 	Project string `json:"project"`
 
-	// Secret is the name of the Kubernetes Secret containing the backend authentication token
+	// Secret is the name of the Kubernetes Secret containing the backend
+	// authentication token (github only; defaults to "github-token").
 	// +optional
 	Secret string `json:"secret,omitempty"`
+
+	// StoreRef names the EnvironmentStore, in the Environment's namespace,
+	// that holds the deployments and their credentials (s3 only).
+	// +optional
+	StoreRef *corev1.LocalObjectReference `json:"storeRef,omitempty"`
 }
 
 // EnvironmentSpec defines the desired state of Environment

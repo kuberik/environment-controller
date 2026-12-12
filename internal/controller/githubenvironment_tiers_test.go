@@ -142,7 +142,7 @@ var _ = Describe("Environment tiers", func() {
 		DescribeTable("findUpstream picks the nearest earlier tier present",
 			func(self string, deployments []fakeDeployment, want string) {
 				ghClient := newFakeGitHub(deployments)
-				got, _, err := reconciler.findUpstream(context.Background(), ghClient, "kuberik", "environment-controller-testing", "kuberik/tier-gate", self)
+				got, _, err := reconciler.findUpstream(context.Background(), ghClient.Repositories, "kuberik", "environment-controller-testing", "kuberik/tier-gate", self)
 				Expect(err).ToNot(HaveOccurred())
 				Expect(got).To(Equal(want))
 			},
@@ -189,7 +189,7 @@ var _ = Describe("Environment tiers", func() {
 			Expect(k8sClient.Create(ctx, env)).To(Succeed())
 			DeferCleanup(func() { Expect(k8sClient.Delete(ctx, env)).To(Succeed()) })
 			Expect(reconciler.createOrUpdateRolloutGate(ctx, env)).To(Succeed())
-			Expect(reconciler.reconcileWave(ctx, newFakeGitHub(deployments), env, rollout)).To(Succeed())
+			Expect(reconciler.reconcileWave(ctx, newFakeGitHub(deployments).Repositories, env, rollout)).To(Succeed())
 
 			gate := &kuberikrolloutv1alpha1.RolloutGate{}
 			Expect(k8sClient.Get(ctx, types.NamespacedName{Name: env.Status.RolloutGateRef.Name, Namespace: namespace}, gate)).To(Succeed())
@@ -228,7 +228,7 @@ var _ = Describe("Environment tiers", func() {
 			Expect(k8sClient.Create(ctx, env)).To(Succeed())
 			DeferCleanup(func() { Expect(k8sClient.Delete(ctx, env)).To(Succeed()) })
 
-			graphData, err := reconciler.buildEnvironmentGraph(ctx, env, ghClient)
+			graphData, err := reconciler.buildEnvironmentGraph(ctx, env, ghClient.Repositories)
 			Expect(err).ToNot(HaveOccurred())
 			Expect(graphData.environmentInfos).To(HaveKey("prod"))
 			Expect(graphData.environmentInfos).To(HaveKey("staging"))

@@ -43,6 +43,7 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	controllerruntimectrl "sigs.k8s.io/controller-runtime/pkg/controller"
+	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/manager"
@@ -148,11 +149,17 @@ type GitHubEnvironmentReconciler struct {
 
 	// Recorder emits events (optional; nil disables events).
 	Recorder record.EventRecorder
+
+	// S3 is the runtime of the s3 backend (clients, queue watchers). Its
+	// configuration lives on each Environment. Nil means a default one.
+	S3     *S3Backend
+	s3Once sync.Once
 }
 
 // +kubebuilder:rbac:groups=environments.kuberik.com,resources=environments,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=environments.kuberik.com,resources=environments/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups=environments.kuberik.com,resources=environments/finalizers,verbs=update
+// +kubebuilder:rbac:groups=environments.kuberik.com,resources=environmentstores,verbs=get;list;watch
 // +kubebuilder:rbac:groups=kuberik.com,resources=rolloutgates,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=kuberik.com,resources=rollouts,verbs=get;list;watch
 // +kubebuilder:rbac:groups=kuberik.com,resources=releaseslices,verbs=get;list;watch
@@ -162,6 +169,8 @@ type GitHubEnvironmentReconciler struct {
 // +kubebuilder:rbac:groups="",resources=services,verbs=get;list;watch
 // +kubebuilder:rbac:groups="",resources=secrets,verbs=get;list;watch
 // +kubebuilder:rbac:groups="",resources=namespaces,verbs=get
+// +kubebuilder:rbac:groups="",resources=serviceaccounts,verbs=get
+// +kubebuilder:rbac:groups="",resources=serviceaccounts/token,verbs=create
 // +kubebuilder:rbac:groups="",resources=events,verbs=create;patch
 
 // Reconcile is part of the main kubernetes reconciliation loop which aims to
@@ -193,7 +202,7 @@ func (r *GitHubEnvironmentReconciler) Reconcile(ctx context.Context, req ctrl.Re
 	}
 
 	// Validate backend
-	if deployment.Spec.Backend.Type != backendTypeGitHub {
+	if !supportedBackend(deployment.Spec.Backend.Type) {
 		return ctrl.Result{}, fmt.Errorf("unsupported backend: %s", deployment.Spec.Backend.Type)
 	}
 
@@ -209,10 +218,10 @@ func (r *GitHubEnvironmentReconciler) Reconcile(ctx context.Context, req ctrl.Re
 		return ctrl.Result{}, err
 	}
 
-	// Get GitHub client
-	githubClient, err := r.getGitHubClient(ctx, deployment)
+	// Get the backend's deployment store
+	githubClient, err := r.getBackend(ctx, deployment)
 	if err != nil {
-		logger.Error(err, "Failed to get GitHub client")
+		logger.Error(err, "Failed to get backend client")
 		return ctrl.Result{}, err
 	}
 
@@ -318,7 +327,22 @@ func (r *GitHubEnvironmentReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		Watches(
 			&kuberikrolloutv1alpha1.Rollout{},
 			handler.EnqueueRequestsFromMapFunc(r.rolloutToEnvironment),
+		).
+		Watches(
+			&kuberikv1alpha1.EnvironmentStore{},
+			handler.EnqueueRequestsFromMapFunc(r.storeToEnvironments),
 		)
+	// S3 change events (SQS queues named by Environments) reconcile the
+	// Environments of a deployment name as soon as any cluster writes to it,
+	// instead of at the next requeue.
+	s3 := r.s3Backend()
+	events := make(chan event.GenericEvent, 1024)
+	s3.handle = r.s3EventsHandler(events)
+	s3.wanted = r.wantedQueues
+	b = b.WatchesRawSource(source.Channel(events, &handler.EnqueueRequestForObject{}))
+	if err := mgr.Add(s3); err != nil {
+		return err
+	}
 	// The ReleaseSlice catalogue is optional. Watch it at once when the kind is
 	// served; otherwise start lazily: poll discovery and add the watch when the
 	// CRD appears, so no restart is needed. Until then waves report
@@ -488,7 +512,7 @@ func (r *GitHubEnvironmentReconciler) getGitHubClient(ctx context.Context, deplo
 }
 
 // createDeploymentStatus creates a GitHub deployment status for the given environment
-func (r *GitHubEnvironmentReconciler) createDeploymentStatus(ctx context.Context, ghClient *github.Client, environment *kuberikv1alpha1.Environment, deploymentID int64, state string, description string) error {
+func (r *GitHubEnvironmentReconciler) createDeploymentStatus(ctx context.Context, ghClient deploymentsAPI, environment *kuberikv1alpha1.Environment, deploymentID int64, state string, description string) error {
 	owner, repo, err := parseProject(environment.Spec.Backend.Project)
 	if err != nil {
 		return err
@@ -522,7 +546,7 @@ func (r *GitHubEnvironmentReconciler) createDeploymentStatus(ctx context.Context
 	reconcileCacheFrom(ctx).invalidate(deploymentID)
 
 	// Create the deployment status
-	_, _, createErr := ghClient.Repositories.CreateDeploymentStatus(ctx, owner, repo, deploymentID, statusRequest)
+	_, _, createErr := ghClient.CreateDeploymentStatus(ctx, owner, repo, deploymentID, statusRequest)
 	if createErr != nil {
 		return fmt.Errorf("failed to create deployment status: %w", createErr)
 	}
@@ -985,7 +1009,7 @@ func (r *GitHubEnvironmentReconciler) extractDeploymentKey(dep *github.Deploymen
 // syncDeploymentHistory ensures a GitHub deployment exists for each rollout history entry
 // and posts a DeploymentStatus matching each entry's bake status. It returns a map of version -> deployment info
 // for versions currently in history.
-func (r *GitHubEnvironmentReconciler) syncDeploymentHistory(ctx context.Context, gh *github.Client, environment *kuberikv1alpha1.Environment, rollout *kuberikrolloutv1alpha1.Rollout) error {
+func (r *GitHubEnvironmentReconciler) syncDeploymentHistory(ctx context.Context, gh deploymentsAPI, environment *kuberikv1alpha1.Environment, rollout *kuberikrolloutv1alpha1.Rollout) error {
 	owner, repo, err := parseProject(environment.Spec.Backend.Project)
 	if err != nil {
 		return err
@@ -1032,7 +1056,7 @@ func (r *GitHubEnvironmentReconciler) syncDeploymentHistory(ctx context.Context,
 		// If not found, query deployments for this specific ref + environment + task
 		// Using task (deployment name) helps differentiate different service deployments
 		if dep == nil {
-			deployments, _, err := gh.Repositories.ListDeployments(ctx, owner, repo, &github.DeploymentsListOptions{
+			deployments, _, err := gh.ListDeployments(ctx, owner, repo, &github.DeploymentsListOptions{
 				Ref:         ref,
 				Task:        task,
 				Environment: formattedEnv,
@@ -1061,7 +1085,7 @@ func (r *GitHubEnvironmentReconciler) syncDeploymentHistory(ctx context.Context,
 
 				// Only when the list item's payload is unreadable, fetch it
 				// individually to get the full payload.
-				fullDeployment, _, err := gh.Repositories.GetDeployment(ctx, owner, repo, *d.ID)
+				fullDeployment, _, err := gh.GetDeployment(ctx, owner, repo, *d.ID)
 				if err != nil {
 					continue
 				}
@@ -1099,7 +1123,7 @@ func (r *GitHubEnvironmentReconciler) syncDeploymentHistory(ctx context.Context,
 				Payload:               payloadJSON,
 				RequiredContexts:      k8sptr.To([]string{}),
 			}
-			created, _, err := gh.Repositories.CreateDeployment(ctx, owner, repo, req)
+			created, _, err := gh.CreateDeployment(ctx, owner, repo, req)
 			if err != nil {
 				return fmt.Errorf("failed to create GitHub deployment: %w", err)
 			}
@@ -1279,7 +1303,7 @@ func applyGitHubStatusToEntry(entry *kuberikrolloutv1alpha1.DeploymentHistoryEnt
 
 // buildHistoryFromDeployments builds history entries from GitHub deployments
 // If rolloutHistoryOrder is provided, process deployments in that order to ensure all entries get their statuses
-func (r *GitHubEnvironmentReconciler) buildHistoryFromDeployments(ctx context.Context, ghClient *github.Client, owner, repo string, deployments []*github.Deployment, rolloutHistoryIDs map[int64]bool, rolloutHistoryOrder []int64, envDeploymentStatuses map[string]map[string]string, envName string) []kuberikrolloutv1alpha1.DeploymentHistoryEntry {
+func (r *GitHubEnvironmentReconciler) buildHistoryFromDeployments(ctx context.Context, ghClient deploymentsAPI, owner, repo string, deployments []*github.Deployment, rolloutHistoryIDs map[int64]bool, rolloutHistoryOrder []int64, envDeploymentStatuses map[string]map[string]string, envName string) []kuberikrolloutv1alpha1.DeploymentHistoryEntry {
 	historyEntries := make([]kuberikrolloutv1alpha1.DeploymentHistoryEntry, 0)
 	seenIDs := make(map[int64]bool) // Avoid duplicates
 
@@ -1327,7 +1351,7 @@ func (r *GitHubEnvironmentReconciler) buildHistoryFromDeployments(ctx context.Co
 
 // processDeploymentForHistory processes a single deployment and returns a DeploymentHistoryEntry
 // It fetches the deployment status from GitHub and applies it to the entry
-func (r *GitHubEnvironmentReconciler) processDeploymentForHistory(ctx context.Context, ghClient *github.Client, owner, repo string, d *github.Deployment, entryID int64, envDeploymentStatuses map[string]map[string]string, envName string) *kuberikrolloutv1alpha1.DeploymentHistoryEntry {
+func (r *GitHubEnvironmentReconciler) processDeploymentForHistory(ctx context.Context, ghClient deploymentsAPI, owner, repo string, d *github.Deployment, entryID int64, envDeploymentStatuses map[string]map[string]string, envName string) *kuberikrolloutv1alpha1.DeploymentHistoryEntry {
 	payload := r.extractDeploymentPayload(d)
 	if payload == nil || payload.Version == nil || payload.Version.Revision == nil || *payload.Version.Revision == "" {
 		return nil
@@ -1371,7 +1395,7 @@ func (r *GitHubEnvironmentReconciler) processDeploymentForHistory(ctx context.Co
 
 // fetchAllDeploymentStatuses fetches all deployment statuses with pagination
 // entryID and envName are optional parameters used for logging errors
-func (r *GitHubEnvironmentReconciler) fetchAllDeploymentStatuses(ctx context.Context, ghClient *github.Client, owner, repo string, deploymentID int64) ([]*github.DeploymentStatus, error) {
+func (r *GitHubEnvironmentReconciler) fetchAllDeploymentStatuses(ctx context.Context, ghClient deploymentsAPI, owner, repo string, deploymentID int64) ([]*github.DeploymentStatus, error) {
 	cache := reconcileCacheFrom(ctx)
 	if cached, ok := cache.get(deploymentID); ok {
 		return cached, nil
@@ -1379,7 +1403,7 @@ func (r *GitHubEnvironmentReconciler) fetchAllDeploymentStatuses(ctx context.Con
 	allStatuses := make([]*github.DeploymentStatus, 0)
 	statusOpts := &github.ListOptions{PerPage: 100}
 	for {
-		pageStatuses, resp, err := ghClient.Repositories.ListDeploymentStatuses(ctx, owner, repo, deploymentID, statusOpts)
+		pageStatuses, resp, err := ghClient.ListDeploymentStatuses(ctx, owner, repo, deploymentID, statusOpts)
 		if err != nil {
 			return allStatuses, err
 		}
@@ -1561,7 +1585,7 @@ type environmentGraphData struct {
 // Environment names are canonical tiers (see wave.Canonical): aliases are one environment.
 //
 //nolint:gocyclo // Core graph logic, deliberately left unchanged by the lint cleanup; split it up in its own change.
-func (r *GitHubEnvironmentReconciler) buildEnvironmentGraph(ctx context.Context, environment *kuberikv1alpha1.Environment, ghClient *github.Client) (*environmentGraphData, error) {
+func (r *GitHubEnvironmentReconciler) buildEnvironmentGraph(ctx context.Context, environment *kuberikv1alpha1.Environment, ghClient deploymentsAPI) (*environmentGraphData, error) {
 	owner, repo, err := parseProject(environment.Spec.Backend.Project)
 	if err != nil {
 		return nil, err
@@ -1577,7 +1601,7 @@ func (r *GitHubEnvironmentReconciler) buildEnvironmentGraph(ctx context.Context,
 
 	// Query all deployments with the same task to discover all environments
 	task := formatDeploymentTask(deploymentName)
-	allDeployments, _, err := ghClient.Repositories.ListDeployments(ctx, owner, repo, &github.DeploymentsListOptions{
+	allDeployments, _, err := ghClient.ListDeployments(ctx, owner, repo, &github.DeploymentsListOptions{
 		Task: task,
 		ListOptions: github.ListOptions{
 			PerPage: 100,

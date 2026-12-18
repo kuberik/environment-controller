@@ -107,11 +107,14 @@ func main() {
 	var ghCacheAddrs, ghCachePasswordFile string
 	flag.StringVar(&ghCache.Backend, "github-cache", githubcache.BackendMemory,
 		"Where GitHub API responses are cached: memory (lost on restart) or valkey (survives restarts, shared).")
-	flag.StringVar(&ghCacheAddrs, "github-cache-valkey-addrs", "", "Comma-separated host:port of the Valkey server(s) for --github-cache=valkey.")
+	flag.StringVar(&ghCacheAddrs, "github-cache-valkey-addrs", "",
+		"Comma-separated host:port of the Valkey server(s) for --github-cache=valkey.")
 	flag.StringVar(&ghCache.ValkeyUsername, "github-cache-valkey-username", "", "Valkey ACL username (optional).")
-	flag.StringVar(&ghCachePasswordFile, "github-cache-valkey-password-file", "", "File holding the Valkey password (optional; else $GITHUB_CACHE_VALKEY_PASSWORD).")
+	flag.StringVar(&ghCachePasswordFile, "github-cache-valkey-password-file", "",
+		"File holding the Valkey password (optional; else $GITHUB_CACHE_VALKEY_PASSWORD).")
 	flag.BoolVar(&ghCache.ValkeyTLS, "github-cache-valkey-tls", false, "Connect to Valkey with TLS.")
-	flag.DurationVar(&ghCache.TTL, "github-cache-ttl", 24*time.Hour, "How long Valkey keeps a cached GitHub response nobody refreshed.")
+	flag.DurationVar(&ghCache.TTL, "github-cache-ttl", 24*time.Hour,
+		"How long Valkey keeps a cached GitHub response nobody refreshed.")
 	flag.StringVar(&ghCache.KeyPrefix, "github-cache-key-prefix", "kuberik:environment-controller", "Valkey key prefix.")
 	flag.Parse()
 

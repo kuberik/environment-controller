@@ -632,40 +632,6 @@ spec:
                   leader:
                     description: Leader is the site leading this (environment, wave).
                     type: string
-                  members:
-                    description: Members are the registered sites of this environment
-                      and of its upstream environment.
-                    items:
-                      description: WaveMemberStatus is one site of a wave as observed
-                        in the backend.
-                      properties:
-                        bakeStatus:
-                          description: BakeStatus of the member's newest deployment.
-                          type: string
-                        deregistered:
-                          description: Deregistered is true when the member was removed
-                            and no longer counts.
-                          type: boolean
-                        environment:
-                          description: Environment of the member.
-                          type: string
-                        revision:
-                          description: Revision of the member's newest deployment.
-                          type: string
-                        site:
-                          description: Site of the member.
-                          type: string
-                        wave:
-                          description: Wave of the member.
-                          format: int32
-                          type: integer
-                      required:
-                      - environment
-                      - site
-                      - wave
-                      type: object
-                    type: array
-                    x-kubernetes-list-type: atomic
                   name:
                     description: |-
                       Name is the deployment name as written to GitHub (with the kuberik prefix).
@@ -688,6 +654,104 @@ spec:
                     description: Wave is the effective wave of this Environment.
                     format: int32
                     type: integer
+                  waves:
+                    description: |-
+                      Waves summarise every wave of this environment and of its upstream
+                      environment, in tier order then wave order.
+                    items:
+                      description: |-
+                        WaveSummaryStatus is one wave of this Environment's tier or of its upstream
+                        tier, as the controller saw it for the last gate decision. Its size grows
+                        only with site names, never with per-site detail.
+
+                        The counts describe the wave's current selection only, and always add up to
+                        len(sites). They show progress; status.wave.blocker says why this site is held.
+                      properties:
+                        attention:
+                          description: |-
+                            Attention names at most five sites that have not succeeded: failed
+                            first, then in progress, then pending.
+                          items:
+                            description: WaveSiteStatus is one site of a wave that
+                              needs attention.
+                            properties:
+                              bakeStatus:
+                                description: BakeStatus of that deployment; empty
+                                  when unknown.
+                                type: string
+                              revision:
+                                description: |-
+                                  Revision is the wave's selection when the site deployed it, else the
+                                  site's newest revision.
+                                type: string
+                              site:
+                                description: Site name.
+                                type: string
+                            required:
+                            - site
+                            type: object
+                          maxItems: 5
+                          type: array
+                          x-kubernetes-list-type: atomic
+                        deregistered:
+                          description: |-
+                            Deregistered are the deregistered sites last recorded in the wave, sorted.
+                            They are not counted.
+                          items:
+                            type: string
+                          type: array
+                          x-kubernetes-list-type: atomic
+                        environment:
+                          description: Environment is the canonical tier (dev, test,
+                            staging, prod).
+                          type: string
+                        failed:
+                          description: Failed counts sites whose bake of the selection
+                            failed or was cancelled.
+                          format: int32
+                          type: integer
+                        inProgress:
+                          description: InProgress counts sites deploying or baking
+                            the selection.
+                          format: int32
+                          type: integer
+                        leader:
+                          description: Leader is the site leading the wave.
+                          type: string
+                        pending:
+                          description: 'Pending counts the rest: not on the selection
+                            yet, or bake unknown.'
+                          format: int32
+                          type: integer
+                        selectedRevision:
+                          description: SelectedRevision is the wave's current selection.
+                          type: string
+                        sites:
+                          description: Sites are the registered sites of the wave,
+                            sorted.
+                          items:
+                            type: string
+                          type: array
+                          x-kubernetes-list-type: atomic
+                        succeeded:
+                          description: Succeeded counts sites that baked the selection
+                            successfully.
+                          format: int32
+                          type: integer
+                        wave:
+                          description: Wave number.
+                          format: int32
+                          type: integer
+                      required:
+                      - environment
+                      - failed
+                      - inProgress
+                      - pending
+                      - succeeded
+                      - wave
+                      type: object
+                    type: array
+                    x-kubernetes-list-type: atomic
                 required:
                 - site
                 - wave

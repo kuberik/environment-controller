@@ -558,21 +558,25 @@ var _ = Describe("Sites and waves", func() {
 			e := mkEnv("eu", euSite, nil)
 			reconcile(e)
 			ap := mkEnv("ap", "ap-south-1", k8sptr.To(int32(2)))
-			member := func() *kuberikv1alpha1.WaveMemberStatus {
+			// member reports how ap's status.wave.waves lists eu: "registered",
+			// "deregistered" or "" (absent).
+			member := func() string {
 				reconcile(ap)
-				for _, m := range get(ap).Status.Wave.Members {
-					if m.Site == euSite {
-						return &m
+				for _, w := range get(ap).Status.Wave.Waves {
+					if slices.Contains(w.Sites, euSite) {
+						return "registered"
+					}
+					if slices.Contains(w.Deregistered, euSite) {
+						return "deregistered"
 					}
 				}
-				return nil
+				return ""
 			}
-			Expect(member()).NotTo(BeNil())
-			Expect(member().Deregistered).To(BeFalse())
+			Expect(member()).To(Equal("registered"))
 
 			Expect(k8sClient.Delete(ctx, get(e))).To(Succeed())
 			reconcile(e)
-			Expect(member().Deregistered).To(BeTrue())
+			Expect(member()).To(Equal("deregistered"))
 
 			mkEnv("eu", euSite, nil)
 			reconcile(e)
@@ -584,7 +588,7 @@ var _ = Describe("Sites and waves", func() {
 			}
 			Expect(lastStatus(eu).Description).NotTo(HavePrefix("Deregistered"))
 			Expect(lastStatus(eu).State).To(Equal(stateSuccess))
-			Expect(member().Deregistered).To(BeFalse())
+			Expect(member()).To(Equal("registered"))
 		})
 
 		It("gives up deregistration when the namespace is terminating and the token Secret is gone", func() {
@@ -738,7 +742,7 @@ var _ = Describe("Sites and waves", func() {
 				Expect(w.Site).To(Equal(euSite))
 				Expect(w.Wave).To(Equal(int32(1)))
 				Expect(w.Role).To(BeEmpty())
-				Expect(w.Members).To(BeEmpty())
+				Expect(w.Waves).To(BeEmpty())
 				Expect(w.Blocker).To(Equal(&kuberikv1alpha1.WaveBlocker{
 					Reason: ReasonDuplicateSite, Environment: "prod", Site: euSite, Names: []string{wApp},
 					Owner: &kuberikv1alpha1.SiteOwner{Cluster: "cluster-self", Namespace: ns1, Name: "eu"},

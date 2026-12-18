@@ -418,17 +418,6 @@ func (r *GitHubEnvironmentReconciler) findUpstream(ctx context.Context, gh deplo
 	return "", nil, nil
 }
 
-func newestDeployment(m wave.Member) (wave.Deployment, bool) {
-	var best wave.Deployment
-	found := false
-	for _, d := range m.Deployments {
-		if !found || d.Order > best.Order {
-			best, found = d, true
-		}
-	}
-	return best, found
-}
-
 // ReasonCandidatesUnresolved is the WaveReady reason when the release catalogue
 // cannot be read, so revisions cannot be mapped to tags.
 const ReasonCandidatesUnresolved = "CandidatesUnresolved"
@@ -579,6 +568,33 @@ func (r *GitHubEnvironmentReconciler) setWaveUnresolved(ctx context.Context, env
 	return r.Status().Update(ctx, env)
 }
 
+// waveSummaryStatus converts the wave package's summaries to the API type.
+func waveSummaryStatus(in []wave.WaveSummary) []kuberikv1alpha1.WaveSummaryStatus {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]kuberikv1alpha1.WaveSummaryStatus, 0, len(in))
+	for _, w := range in {
+		ws := kuberikv1alpha1.WaveSummaryStatus{
+			Environment:      w.Environment,
+			Wave:             w.Wave,
+			Leader:           w.Leader,
+			SelectedRevision: w.SelectedRevision,
+			Sites:            w.Sites,
+			Deregistered:     w.Deregistered,
+			Succeeded:        w.Succeeded,
+			InProgress:       w.InProgress,
+			Failed:           w.Failed,
+			Pending:          w.Pending,
+		}
+		for _, a := range w.Attention {
+			ws.Attention = append(ws.Attention, kuberikv1alpha1.WaveSiteStatus{Site: a.Site, Revision: a.Revision, BakeStatus: a.Bake})
+		}
+		out = append(out, ws)
+	}
+	return out
+}
+
 // applyWaveStatus writes status.wave and the WaveReady / LockstepConsistent
 // conditions when they changed.
 func (r *GitHubEnvironmentReconciler) applyWaveStatus(ctx context.Context, env *kuberikv1alpha1.Environment, in wave.Input, dec wave.Decision) error {
@@ -591,23 +607,7 @@ func (r *GitHubEnvironmentReconciler) applyWaveStatus(ctx context.Context, env *
 		Leader:           dec.Leader,
 		SelectedRevision: dec.SelectedRevision,
 	}
-	for _, m := range in.Members {
-		ms := kuberikv1alpha1.WaveMemberStatus{Environment: m.Environment, Site: m.Site, Wave: m.Wave, Deregistered: m.Deregistered}
-		if d, ok := newestDeployment(m); ok {
-			ms.Revision, ms.BakeStatus = d.Revision, d.Bake
-		}
-		ws.Members = append(ws.Members, ms)
-	}
-	sort.SliceStable(ws.Members, func(i, j int) bool {
-		a, b := ws.Members[i], ws.Members[j]
-		if a.Environment != b.Environment {
-			return a.Environment < b.Environment
-		}
-		if a.Wave != b.Wave {
-			return a.Wave < b.Wave
-		}
-		return a.Site < b.Site
-	})
+	ws.Waves = waveSummaryStatus(wave.Summarize(in))
 
 	ws.Blocker = waveBlockerStatus(dec.Blocker)
 	before := env.Status.DeepCopy()

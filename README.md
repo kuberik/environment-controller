@@ -128,7 +128,44 @@ When the wave-1 leader sets `lockstep: true`, its allowed set is pinned to the c
 
 ### Status and conditions
 
-`status.wave` records site, wave, role (`Leader`/`Follower`), leader, selected revision and the observed members. It is written before the RolloutGate is updated. Every Environment gets these conditions (`Deprecated` only while `spec.relationship` is set):
+`status.wave` records site, wave, role (`Leader`/`Follower`), leader and selected revision. It also summarises every wave of this tier and of its upstream tier in `status.wave.waves`. It is written before the RolloutGate is updated.
+
+Each entry of `waves` has:
+
+- the wave's leader and its selection;
+- its registered sites (names only) and its deregistered sites;
+- counts for the selection: `succeeded`, `inProgress`, `failed` and `pending`. They always add up to the number of sites.
+- `attention`: at most five sites that have not succeeded, failed ones first.
+
+Per-site detail beyond that stays in the backend, so the object grows only by a site name per site. The counts show progress on the current selection. `status.wave.blocker` and the `WaveReady` condition say why this site is held.
+
+```yaml
+status:
+  wave:
+    site: eu-west-1
+    wave: 2
+    role: Follower
+    leader: eu-central-1
+    selectedRevision: 9f3c1e7a...
+    waves:
+    - environment: prod
+      wave: 1
+      leader: ap-northeast-1
+      selectedRevision: 9f3c1e7a...
+      sites: [ap-northeast-1, ap-south-1, us-east-2]
+      succeeded: 1
+      inProgress: 1
+      failed: 1
+      pending: 0
+      attention:
+      - {site: ap-south-1, revision: 9f3c1e7a..., bakeStatus: Failed}
+      - {site: us-east-2, revision: 9f3c1e7a..., bakeStatus: InProgress}
+    - environment: prod
+      wave: 2
+      # ...
+```
+
+Every Environment gets these conditions (`Deprecated` only while `spec.relationship` is set):
 
 | Condition | Status / Reason | Meaning |
 | --- | --- | --- |

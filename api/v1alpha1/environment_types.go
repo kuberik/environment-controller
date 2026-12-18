@@ -178,23 +178,59 @@ const (
 	WaveRoleFollower WaveRole = "Follower"
 )
 
-// WaveMemberStatus is one site of a wave as observed in the backend.
-type WaveMemberStatus struct {
-	// Environment of the member.
-	Environment string `json:"environment"`
-	// Site of the member.
+// WaveSiteStatus is one site of a wave that needs attention.
+type WaveSiteStatus struct {
+	// Site name.
 	Site string `json:"site"`
-	// Wave of the member.
-	Wave int32 `json:"wave"`
-	// Revision of the member's newest deployment.
+	// Revision is the wave's selection when the site deployed it, else the
+	// site's newest revision.
 	// +optional
 	Revision string `json:"revision,omitempty"`
-	// BakeStatus of the member's newest deployment.
+	// BakeStatus of that deployment; empty when unknown.
 	// +optional
 	BakeStatus string `json:"bakeStatus,omitempty"`
-	// Deregistered is true when the member was removed and no longer counts.
+}
+
+// WaveSummaryStatus is one wave of this Environment's tier or of its upstream
+// tier, as the controller saw it for the last gate decision. Its size grows
+// only with site names, never with per-site detail.
+//
+// The counts describe the wave's current selection only, and always add up to
+// len(sites). They show progress; status.wave.blocker says why this site is held.
+type WaveSummaryStatus struct {
+	// Environment is the canonical tier (dev, test, staging, prod).
+	Environment string `json:"environment"`
+	// Wave number.
+	Wave int32 `json:"wave"`
+	// Leader is the site leading the wave.
 	// +optional
-	Deregistered bool `json:"deregistered,omitempty"`
+	Leader string `json:"leader,omitempty"`
+	// SelectedRevision is the wave's current selection.
+	// +optional
+	SelectedRevision string `json:"selectedRevision,omitempty"`
+	// Sites are the registered sites of the wave, sorted.
+	// +listType=atomic
+	// +optional
+	Sites []string `json:"sites,omitempty"`
+	// Deregistered are the deregistered sites last recorded in the wave, sorted.
+	// They are not counted.
+	// +listType=atomic
+	// +optional
+	Deregistered []string `json:"deregistered,omitempty"`
+	// Succeeded counts sites that baked the selection successfully.
+	Succeeded int32 `json:"succeeded"`
+	// InProgress counts sites deploying or baking the selection.
+	InProgress int32 `json:"inProgress"`
+	// Failed counts sites whose bake of the selection failed or was cancelled.
+	Failed int32 `json:"failed"`
+	// Pending counts the rest: not on the selection yet, or bake unknown.
+	Pending int32 `json:"pending"`
+	// Attention names at most five sites that have not succeeded: failed
+	// first, then in progress, then pending.
+	// +listType=atomic
+	// +kubebuilder:validation:MaxItems=5
+	// +optional
+	Attention []WaveSiteStatus `json:"attention,omitempty"`
 }
 
 // SiteOwner identifies the Environment object that owns a site.
@@ -275,10 +311,11 @@ type WaveStatus struct {
 	// SelectedRevision is the revision the leader of this wave currently selected.
 	// +optional
 	SelectedRevision string `json:"selectedRevision,omitempty"`
-	// Members are the registered sites of this environment and of its upstream environment.
+	// Waves summarise every wave of this environment and of its upstream
+	// environment, in tier order then wave order.
 	// +listType=atomic
 	// +optional
-	Members []WaveMemberStatus `json:"members,omitempty"`
+	Waves []WaveSummaryStatus `json:"waves,omitempty"`
 	// Blocker explains why the site is not Ready; nil when WaveReady is True.
 	// +optional
 	Blocker *WaveBlocker `json:"blocker,omitempty"`

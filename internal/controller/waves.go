@@ -570,7 +570,10 @@ func (r *GitHubEnvironmentReconciler) setWaveUnresolved(ctx context.Context, env
 
 // waveSummaryStatus converts the wave package's summaries to the API type.
 func waveSummaryStatus(in []wave.WaveSummary) []kuberikv1alpha1.WaveSummaryStatus {
-	var out []kuberikv1alpha1.WaveSummaryStatus
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]kuberikv1alpha1.WaveSummaryStatus, 0, len(in))
 	for _, w := range in {
 		ws := kuberikv1alpha1.WaveSummaryStatus{
 			Environment:      w.Environment,

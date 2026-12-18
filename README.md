@@ -236,6 +236,21 @@ Large fleets multiply the status lists by the number of sites. The budget relies
 
 See `config/samples/environment-sites-and-waves.yaml` for a three-site example.
 
+## GitHub cache
+
+Every GitHub read goes through an HTTP cache (prow's `ghcache`), partitioned by a hash of the token. Each stored answer is revalidated with a conditional request, and a `304 Not Modified` does not count against GitHub's rate limit. The store behind it is selectable:
+
+| Flag | Default | |
+|---|---|---|
+| `--github-cache` | `memory` | `memory` (bounded, lost on restart) or `valkey` |
+| `--github-cache-valkey-addrs` | | comma-separated `host:port` |
+| `--github-cache-valkey-username` / `--github-cache-valkey-password-file` | | Valkey auth (optional; the password can also come from `$GITHUB_CACHE_VALKEY_PASSWORD`) |
+| `--github-cache-valkey-tls` | `false` | connect with TLS |
+| `--github-cache-ttl` | `24h` | how long Valkey keeps an entry nobody refreshed |
+| `--github-cache-key-prefix` | `kuberik:environment-controller` | key namespace |
+
+With Valkey the cache survives restarts and upgrades, and clusters that point at one Valkey with the same token share it: the first to see a change pays for it, the others get a `304`. A small in-memory copy stays in front; Valkey holds the body and its ETag, and the body crosses the network only when the ETag differs. Valkey needs no persistence (`--save "" --appendonly no`, `maxmemory-policy allkeys-lru`): a lost cache only costs one cold read. A Valkey error falls back to the local copy and never fails a reconcile. The token is never stored: `Authorization` is removed from `Vary` before caching, and keys use the token's SHA-256. The same store (`pkg/githubcache`) backs the rollout dashboard's cache.
+
 ## S3 backend
 
 `backend.type: s3` keeps deployments and their statuses in one S3 bucket that

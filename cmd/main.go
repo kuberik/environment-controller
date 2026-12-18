@@ -21,6 +21,8 @@ import (
 	"flag"
 	"net/http"
 	"os"
+	"strings"
+	"time"
 
 	// Import all Kubernetes client auth plugins (e.g. Azure, GCP, OIDC, etc.)
 	// to ensure that exec-entrypoint and run can make use of them.
@@ -37,6 +39,9 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/webhook"
 	v1 "sigs.k8s.io/gateway-api/apis/v1"
 	"sigs.k8s.io/prow/pkg/ghcache"
+
+	"github.com/cjwagner/httpcache"
+	"github.com/kuberik/environment-controller/pkg/githubcache"
 
 	releasev1alpha1 "github.com/kuberik/release-controller/api/v1alpha1"
 	kuberikrolloutv1alpha1 "github.com/kuberik/rollout-controller/api/v1alpha1"
@@ -98,6 +103,19 @@ func main() {
 		Development: true,
 	}
 	opts.BindFlags(flag.CommandLine)
+	var ghCache githubcache.Config
+	var ghCacheAddrs, ghCachePasswordFile string
+	flag.StringVar(&ghCache.Backend, "github-cache", githubcache.BackendMemory,
+		"Where GitHub API responses are cached: memory (lost on restart) or valkey (survives restarts, shared).")
+	flag.StringVar(&ghCacheAddrs, "github-cache-valkey-addrs", "",
+		"Comma-separated host:port of the Valkey server(s) for --github-cache=valkey.")
+	flag.StringVar(&ghCache.ValkeyUsername, "github-cache-valkey-username", "", "Valkey ACL username (optional).")
+	flag.StringVar(&ghCachePasswordFile, "github-cache-valkey-password-file", "",
+		"File holding the Valkey password (optional; else $GITHUB_CACHE_VALKEY_PASSWORD).")
+	flag.BoolVar(&ghCache.ValkeyTLS, "github-cache-valkey-tls", false, "Connect to Valkey with TLS.")
+	flag.DurationVar(&ghCache.TTL, "github-cache-ttl", 24*time.Hour,
+		"How long Valkey keeps a cached GitHub response nobody refreshed.")
+	flag.StringVar(&ghCache.KeyPrefix, "github-cache-key-prefix", "kuberik:environment-controller", "Valkey key prefix.")
 	flag.Parse()
 
 	ctrl.SetLogger(zap.New(zap.UseFlagOptions(&opts)))
@@ -195,8 +213,32 @@ func main() {
 
 	// Initialize ghcache transport for GitHub API caching
 	// ghcache supports partitioned cache by auth header, so different tokens are automatically isolated
+	// The store behind it is memory by default, or Valkey (--github-cache=valkey) so the cache survives restarts.
+	if ghCacheAddrs != "" {
+		ghCache.ValkeyAddrs = strings.Split(ghCacheAddrs, ",")
+	}
+	if ghCachePasswordFile != "" {
+		pw, err := os.ReadFile(ghCachePasswordFile)
+		if err != nil {
+			setupLog.Error(err, "unable to read the Valkey password file")
+			os.Exit(1)
+		}
+		ghCache.ValkeyPassword = strings.TrimSpace(string(pw))
+	} else {
+		ghCache.ValkeyPassword = os.Getenv("GITHUB_CACHE_VALKEY_PASSWORD")
+	}
+	ghCache.OnError = func(err error) { setupLog.Error(err, "GitHub cache: Valkey unavailable, using the local copy") }
+	ghStore, err := githubcache.New(ghCache)
+	if err != nil {
+		setupLog.Error(err, "unable to set up the GitHub cache")
+		os.Exit(1)
+	}
+	defer ghStore.Close()
+	setupLog.Info("GitHub cache", "backend", ghStore.Backend())
 	baseTransport := http.DefaultTransport.(*http.Transport).Clone()
-	cacheTransport := ghcache.NewMemCache(baseTransport, 10, ghcache.NewRequestThrottlingTimes(0, 0, 0, 0, 0))
+	cacheTransport := ghcache.NewFromCache(githubcache.DropAuthVary(baseTransport),
+		func(partitionKey string, _ *time.Time) httpcache.Cache { return ghStore.Partition(partitionKey) },
+		10, ghcache.NewRequestThrottlingTimes(0, 0, 0, 0, 0))
 
 	if err := (&controller.GitHubEnvironmentReconciler{
 		Client:                  mgr.GetClient(),

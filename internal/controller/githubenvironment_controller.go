@@ -1029,6 +1029,49 @@ func (r *GitHubEnvironmentReconciler) extractDeploymentKey(dep *github.Deploymen
 // syncDeploymentHistory ensures a GitHub deployment exists for each rollout history entry
 // and posts a DeploymentStatus matching each entry's bake status. It returns a map of version -> deployment info
 // for versions currently in history.
+// findOwnDeployment returns this site's deployment of one history entry, or nil.
+// It pages through every deployment of the revision in the environment: other
+// sites deploy the same revision, so the one looked for can be on any page, and
+// missing it would create a duplicate.
+func (r *GitHubEnvironmentReconciler) findOwnDeployment(ctx context.Context, gh deploymentsAPI, owner, repo, ref, task, formattedEnv, historyID, site string, self deploymentOwner) (*github.Deployment, error) {
+	opts := &github.DeploymentsListOptions{
+		Ref:         ref,
+		Task:        task,
+		Environment: formattedEnv,
+		ListOptions: github.ListOptions{PerPage: deploymentsPerPage},
+	}
+	for {
+		deployments, resp, err := gh.ListDeployments(ctx, owner, repo, opts)
+		if err != nil {
+			return nil, fmt.Errorf("failed to list deployments for ref %s: %w", ref, err)
+		}
+		for _, d := range deployments {
+			if d.ID == nil {
+				continue
+			}
+			// Try to extract key from list response first (faster). A readable
+			// payload decides the match; a non-matching one is never refetched.
+			existingKey := r.extractDeploymentKey(d)
+			if existingKey == nil {
+				// Only when the list item's payload is unreadable, fetch it
+				// individually to get the full payload.
+				full, _, err := gh.GetDeployment(ctx, owner, repo, *d.ID)
+				if err != nil {
+					continue
+				}
+				d, existingKey = full, r.extractDeploymentKey(full)
+			}
+			if existingKey != nil && existingKey.ID == historyID && existingKey.Site == site && ownerMatches(existingKey.Owner, self) {
+				return d, nil
+			}
+		}
+		if resp == nil || resp.NextPage == 0 {
+			return nil, nil
+		}
+		opts.Page = resp.NextPage
+	}
+}
+
 func (r *GitHubEnvironmentReconciler) syncDeploymentHistory(ctx context.Context, gh deploymentsAPI, environment *kuberikv1alpha1.Environment, rollout *kuberikrolloutv1alpha1.Rollout) error {
 	owner, repo, err := parseProject(environment.Spec.Backend.Project)
 	if err != nil {
@@ -1076,45 +1119,12 @@ func (r *GitHubEnvironmentReconciler) syncDeploymentHistory(ctx context.Context,
 		// If not found, query deployments for this specific ref + environment + task
 		// Using task (deployment name) helps differentiate different service deployments
 		if dep == nil {
-			deployments, _, err := gh.ListDeployments(ctx, owner, repo, &github.DeploymentsListOptions{
-				Ref:         ref,
-				Task:        task,
-				Environment: formattedEnv,
-			})
+			dep, err = r.findOwnDeployment(ctx, gh, owner, repo, ref, task, formattedEnv, historyID, site, self)
 			if err != nil {
-				return fmt.Errorf("failed to list deployments for ref %s: %w", ref, err)
+				return err
 			}
-
-			// Check all deployments to find one with our ID
-			for _, d := range deployments {
-				if d.ID == nil {
-					continue
-				}
-
-				// Try to extract key from list response first (faster). A readable
-				// payload decides the match; a non-matching one is never refetched.
-				existingKey := r.extractDeploymentKey(d)
-				if existingKey != nil {
-					if existingKey.ID == historyID && existingKey.Site == site && ownerMatches(existingKey.Owner, self) {
-						dep = d
-						keyToDeployment[key] = dep
-						break
-					}
-					continue
-				}
-
-				// Only when the list item's payload is unreadable, fetch it
-				// individually to get the full payload.
-				fullDeployment, _, err := gh.GetDeployment(ctx, owner, repo, *d.ID)
-				if err != nil {
-					continue
-				}
-				existingKey = r.extractDeploymentKey(fullDeployment)
-				if existingKey != nil && existingKey.ID == historyID && existingKey.Site == site && ownerMatches(existingKey.Owner, self) {
-					dep = fullDeployment
-					keyToDeployment[key] = dep
-					break
-				}
+			if dep != nil {
+				keyToDeployment[key] = dep
 			}
 		}
 
